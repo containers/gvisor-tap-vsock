@@ -38,6 +38,8 @@ type dnsHandler struct {
 	// forwarded query so that changes to the host's DNS servers are followed.
 	nameservers func() []string
 	client      *dns.Client
+	// outboundAllow restricts the names resolved upstream. Empty allows all.
+	outboundAllow []*regexp.Regexp
 }
 
 func (h *dnsHandler) handle(w dns.ResponseWriter, r *dns.Msg, responseMessageSize int) {
@@ -132,6 +134,17 @@ func splitTxt(s string) []string {
 	return c
 }
 
+// matchesAllowlist checks whether the given domain matches at least one of
+// the compiled regex patterns. Returns false if the allowlist is empty.
+func matchesAllowlist(domain string, allowlist []*regexp.Regexp) bool {
+	for _, re := range allowlist {
+		if re.MatchString(domain) {
+			return true
+		}
+	}
+	return false
+}
+
 // rcodeForLookupError maps an error returned by the upstream resolver to a DNS
 // response code. Only a definitive "not found" answer is reported as
 // NXDOMAIN; anything else (timeouts, unreachable servers, malformed upstream
@@ -167,6 +180,16 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
 	for _, q := range m.Question {
 		if done := h.addLocalAnswers(m, q); done {
 			return
+		}
+
+		// Check outbound allowlist before upstream resolution.
+		if len(h.outboundAllow) > 0 {
+			domain := strings.TrimSuffix(q.Name, ".")
+			if !matchesAllowlist(domain, h.outboundAllow) {
+				log.Debugf("Blocking DNS query for %q (not in outboundAllow)", domain)
+				m.Rcode = dns.RcodeNameError
+				return
+			}
 		}
 
 		resolver := h.upstream
@@ -345,19 +368,20 @@ type Server struct {
 	handler *dnsHandler
 }
 
-func New(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone) (*Server, error) {
+func New(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone, outboundAllow []*regexp.Regexp) (*Server, error) {
 	upstream := &net.Resolver{
 		PreferGo: false,
 	}
-	return NewWithUpstreamResolver(udpConn, tcpLn, zones, upstream)
+	return NewWithUpstreamResolver(udpConn, tcpLn, zones, upstream, outboundAllow)
 }
 
-func NewWithUpstreamResolver(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone, upstream upstreamResolver) (*Server, error) {
+func NewWithUpstreamResolver(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone, upstream upstreamResolver, outboundAllow []*regexp.Regexp) (*Server, error) {
 	handler := &dnsHandler{
-		zones:       zones,
-		upstream:    upstream,
-		nameservers: newResolvConf(hostResolvConf).nameservers,
-		client:      &dns.Client{},
+		zones:         zones,
+		upstream:      upstream,
+		nameservers:   newResolvConf(hostResolvConf).nameservers,
+		client:        &dns.Client{},
+		outboundAllow: outboundAllow,
 	}
 	return &Server{udpConn: udpConn, tcpLn: tcpLn, handler: handler}, nil
 }
