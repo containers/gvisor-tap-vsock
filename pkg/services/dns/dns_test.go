@@ -27,7 +27,7 @@ var _ = ginkgo.Describe("dns add test", func() {
 	var server *Server
 
 	ginkgo.BeforeEach(func() {
-		server, _ = New(nil, nil, []types.Zone{})
+		server, _ = New(nil, nil, []types.Zone{}, nil)
 	})
 
 	ginkgo.It("should add dns zone with ip", func() {
@@ -170,7 +170,7 @@ var _ = ginkgo.Describe("dns add test", func() {
 					},
 				},
 			},
-		})
+		}, nil)
 		gomega.Expect(server.addZone(types.Zone{
 			Name: "testing.",
 			Records: []types.Record{
@@ -244,7 +244,7 @@ var _ = ginkgo.Describe("dns add test", func() {
 	ginkgo.It("should preserve Protected flag when merging into existing zone", func() {
 		server, _ = New(nil, nil, []types.Zone{
 			{Name: "system.internal.", Protected: true, DefaultIP: net.ParseIP("10.0.0.1")},
-		})
+		}, nil)
 		err := server.addZone(types.Zone{
 			Name:    "system.internal.",
 			Records: []types.Record{{Name: "api", IP: net.ParseIP("10.0.0.2")}},
@@ -279,7 +279,7 @@ var _ = ginkgo.Describe("dns zone validation", func() {
 				Protected: true,
 				DefaultIP: net.ParseIP("192.168.127.1"),
 			},
-		})
+		}, nil)
 	})
 
 	ginkgo.It("should reject empty zone name", func() {
@@ -579,7 +579,7 @@ var _ = ginkgo.Describe("forwarding unhandled record types", func() {
 				},
 			},
 		}
-		server, err = NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream)
+		server, err = NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream, nil)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 		// Point the raw forwarder at the mock upstream server. Its AAAA
 		// response intentionally differs from the typed resolver's response.
@@ -726,7 +726,7 @@ var _ = ginkgo.Describe("upstream lookup errors", func() {
 	qtypes := []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeMX, dns.TypeNS, dns.TypeSRV, dns.TypeTXT}
 
 	query := func(err error, qtype uint16) *dns.Msg {
-		server, newErr := NewWithUpstreamResolver(nil, nil, []types.Zone{}, &failingResolver{err: err})
+		server, newErr := NewWithUpstreamResolver(nil, nil, []types.Zone{}, &failingResolver{err: err}, nil)
 		gomega.Expect(newErr).ToNot(gomega.HaveOccurred())
 		m := new(dns.Msg)
 		m.SetQuestion("example.org.", qtype)
@@ -774,7 +774,7 @@ var _ = ginkgo.Describe("name without records of the requested type", func() {
 	notFound := &net.DNSError{Err: "no such host", Name: "example.org.", IsNotFound: true}
 
 	query := func(upstream upstreamResolver, qtype uint16) *dns.Msg {
-		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream)
+		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream, nil)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 		m := new(dns.Msg)
 		m.SetQuestion("example.org.", qtype)
@@ -873,7 +873,7 @@ func startDNSServer(upstream upstreamResolver) (string, func(), error) {
 		return "", nil, err
 	}
 
-	server, err := NewWithUpstreamResolver(udpConn, tcpLn, nil, upstream)
+	server, err := NewWithUpstreamResolver(udpConn, tcpLn, nil, upstream, nil)
 	if err != nil {
 		return "", nil, err
 	}

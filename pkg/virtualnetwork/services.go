@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/containers/gvisor-tap-vsock/pkg/dnscache"
 	"github.com/containers/gvisor-tap-vsock/pkg/services/dhcp"
 	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
@@ -38,7 +39,8 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
 		return nil, nil, nil, err
 	}
 
-	dnsServer, err := createDNSServer(configuration, s)
+	dnsCache := dnscache.New(dnscache.DefaultMaxEntries, dnscache.DefaultTTL)
+	dnsServer, err := createDNSServer(configuration, s, dnsCache)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -59,7 +61,7 @@ func parseNATTable(configuration *types.Configuration) map[tcpip.Address]tcpip.A
 	return translation
 }
 
-func createDNSServer(configuration *types.Configuration, s *stack.Stack) (*dns.Server, error) {
+func createDNSServer(configuration *types.Configuration, s *stack.Stack, cache *dnscache.DNSCache) (*dns.Server, error) {
 	udpConn, err := gonet.DialUDP(s, &tcpip.FullAddress{
 		NIC:  1,
 		Addr: tcpip.AddrFrom4Slice(net.ParseIP(configuration.GatewayIP).To4()),
@@ -78,7 +80,7 @@ func createDNSServer(configuration *types.Configuration, s *stack.Stack) (*dns.S
 		return nil, err
 	}
 
-	server, err := dns.New(udpConn, tcpLn, configuration.DNS)
+	server, err := dns.New(udpConn, tcpLn, configuration.DNS, cache)
 	if err != nil {
 		return nil, err
 	}
