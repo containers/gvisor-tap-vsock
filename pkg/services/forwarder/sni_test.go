@@ -262,7 +262,7 @@ func isPrintableASCII(s string) bool {
 }
 
 // checkProperties verifies the property invariants P1-P4 from the plan.
-func checkProperties(t *testing.T, data []byte, sni string, peeked int, err error) {
+func checkProperties(t *testing.T, data []byte, sni string, _ []string, peeked int, err error) {
 	t.Helper()
 	// P1: no panic — implicit if we reach here.
 	// P2: non-empty on success.
@@ -274,7 +274,7 @@ func checkProperties(t *testing.T, data []byte, sni string, peeked int, err erro
 	// P3: defined error types.
 	if err != nil {
 		require.True(t,
-			errors.Is(err, ErrNotTLS) || errors.Is(err, ErrNoSNI) || errors.Is(err, ErrECH) || errors.Is(err, ErrShortRead),
+			isPeekSNIError(err),
 			"P3: unexpected error type: %v", err)
 	}
 	// P7: bounded peek.
@@ -291,10 +291,10 @@ func TestPeekSNI_TLS12(t *testing.T) {
 	opts.serverName = "example.com"
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
 }
 
 func TestPeekSNI_TLS13(t *testing.T) {
@@ -307,10 +307,10 @@ func TestPeekSNI_TLS13(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
 }
 
 func TestPeekSNI_TLS11(t *testing.T) {
@@ -321,10 +321,10 @@ func TestPeekSNI_TLS11(t *testing.T) {
 	opts.cipherSuites = []uint16{0x002f, 0x0035, 0x003c} // TLS 1.1 cipher suites
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
 }
 
 func TestPeekSNI_TLS10(t *testing.T) {
@@ -334,10 +334,10 @@ func TestPeekSNI_TLS10(t *testing.T) {
 	opts.handshakeVersion = 0x0301  // TLS 1.0 in ClientHello body
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
 }
 
 func TestPeekSNI_SSLv3(t *testing.T) {
@@ -347,11 +347,11 @@ func TestPeekSNI_SSLv3(t *testing.T) {
 	opts.handshakeVersion = 0x0300  // SSLv3 in ClientHello body
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	// SSLv3 ClientHello has the same structure — parser does not reject by version.
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
 }
 
 // TestPeekSNI_FakeVersion_TLS14 verifies that a ClientHello claiming to be
@@ -366,13 +366,63 @@ func TestPeekSNI_FakeVersion_TLS14(t *testing.T) {
 	opts.handshakeVersion = 0x0305  // fake "TLS 1.4" in ClientHello body
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	// Parser does not validate version — this is correct. Rejecting unknown
 	// versions would break forward compatibility and is explicitly discouraged
 	// by RFC 8446.
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
+}
+
+func TestPeekSNI_HandshakeHeaderSplitAcrossRecords(t *testing.T) {
+	for _, split := range []int{1, 2, 3} {
+		opts := defaultOpts()
+		opts.serverName = "example.com"
+		opts.extensions = []tlsExtension{buildSNIExtension("example.com")}
+		opts.fragmentAt = []int{split}
+		data := buildClientHello(opts)
+
+		sni, _, peeked, err := PeekSNI(bufio.NewReader(bytes.NewReader(data)))
+		require.NoError(t, err, "split at %d", split)
+		require.Equal(t, "example.com", sni)
+		require.Equal(t, len(data), peeked)
+	}
+}
+
+func TestPeekSNI_OneByteRecords(t *testing.T) {
+	opts := defaultOpts()
+	opts.serverName = "example.com"
+	opts.extensions = []tlsExtension{buildSNIExtension("example.com")}
+	hs := buildClientHello(defaultOptsWithSNI("example.com"))[5:]
+	for i := 1; i < len(hs); i++ {
+		opts.fragmentAt = append(opts.fragmentAt, i)
+	}
+	data := buildClientHello(opts)
+
+	sni, _, peeked, err := PeekSNI(bufio.NewReaderSize(bytes.NewReader(data), len(data)))
+	require.NoError(t, err)
+	require.Equal(t, "example.com", sni)
+	require.Equal(t, len(data), peeked)
+}
+
+func TestPeekSNI_RejectsNonASCIIThatLowercasesToASCII(t *testing.T) {
+	// U+212A KELVIN SIGN lowercases to an ASCII "k".
+	opts := defaultOpts()
+	opts.serverName = "K.example"
+	opts.extensions = []tlsExtension{buildSNIExtension("K.example")}
+	data := buildClientHello(opts)
+
+	sni, _, _, err := PeekSNI(bufio.NewReader(bytes.NewReader(data)))
+	require.Error(t, err)
+	require.Empty(t, sni)
+}
+
+func defaultOptsWithSNI(hostname string) clientHelloOpts {
+	opts := defaultOpts()
+	opts.serverName = hostname
+	opts.extensions = []tlsExtension{buildSNIExtension(hostname)}
+	return opts
 }
 
 // TestPeekSNI_BogusVersions verifies that extreme/invalid version values
@@ -398,12 +448,87 @@ func TestPeekSNI_BogusVersions(t *testing.T) {
 			opts.handshakeVersion = tc.hsVer
 			data := buildClientHello(opts)
 			br := bufio.NewReader(bytes.NewReader(data))
-			sni, peeked, err := PeekSNI(br)
+			sni, alpn, peeked, err := PeekSNI(br)
 			require.NoError(t, err)
 			require.Equal(t, "example.com", sni)
-			checkProperties(t, data, sni, peeked, err)
+			checkProperties(t, data, sni, alpn, peeked, err)
 		})
 	}
+}
+
+// largeClientHello returns a ClientHello for hostname whose handshake body
+// is exactly maxClientHelloLen bytes, split into the given number of
+// records of about equal size.
+func largeClientHello(hostname string, records int) []byte {
+	opts := defaultOpts()
+	opts.serverName = hostname
+	sniExt := buildSNIExtension(hostname)
+	opts.extensions = []tlsExtension{sniExt, {typ: 0x0015}}
+	// Body length without padding, then grow the padding extension to fill
+	// the body up to the limit. The handshake header is 4 bytes.
+	base := len(buildClientHello(opts)) - 5 - 4
+	opts.extensions[1].data = make([]byte, maxClientHelloLen-base)
+	hs := buildClientHello(opts)[5:]
+	if len(hs) != 4+maxClientHelloLen {
+		panic("largeClientHello: wrong body length")
+	}
+	var splits []int
+	for i := 1; i < records; i++ {
+		splits = append(splits, i*len(hs)/records)
+	}
+	return fragmentIntoRecords(hs, opts.version, splits)
+}
+
+// A ClientHello of the maximum size must parse however it is split into
+// records, up to the record limit that the wire-size limit allows for; past
+// that it is rejected outright instead of failing as a short read.
+func TestPeekSNI_MaxSizeClientHelloAcrossRecords(t *testing.T) {
+	for _, records := range []int{5, 6, 32, maxClientHelloRecords} {
+		data := largeClientHello("example.com", records)
+		require.LessOrEqual(t, len(data), maxClientHelloWireLen, "%d records", records)
+		br := bufio.NewReaderSize(bytes.NewReader(data), maxClientHelloWireLen)
+		sni, _, peeked, err := PeekSNI(br)
+		require.NoError(t, err, "%d records", records)
+		require.Equal(t, "example.com", sni, "%d records", records)
+		require.Equal(t, len(data), peeked, "%d records", records)
+	}
+
+	data := largeClientHello("example.com", maxClientHelloRecords+1)
+	require.Greater(t, len(data), maxClientHelloWireLen)
+	_, _, _, err := PeekSNI(bufio.NewReaderSize(bytes.NewReader(data), len(data)))
+	require.ErrorIs(t, err, ErrNotTLS)
+}
+
+// A zero-length protocol name is malformed (RFC 7301 requires at least one
+// byte), so the whole list is dropped as for other malformed ALPN data.
+func TestParseALPNExtension_RejectsEmptyName(t *testing.T) {
+	alpnData := func(names ...string) []byte {
+		var list []byte
+		for _, n := range names {
+			list = append(list, byte(len(n))) // #nosec G115
+			list = append(list, n...)
+		}
+		return append([]byte{byte(len(list) >> 8), byte(len(list))}, list...) // #nosec G115
+	}
+	require.Nil(t, parseALPNExtension(alpnData("")))
+	require.Nil(t, parseALPNExtension(alpnData("h2", "")))
+	require.Nil(t, parseALPNExtension(alpnData("", "h2")))
+	require.Equal(t, []string{"h2", "http/1.1"}, parseALPNExtension(alpnData("h2", "http/1.1")))
+}
+
+// The protocol list must fill the ALPN extension exactly; bytes after it make
+// the extension malformed, which drops the list without affecting the SNI.
+func TestParseALPNExtension_RejectsTrailingBytes(t *testing.T) {
+	exact := []byte{0x00, 0x03, 0x02, 'h', '2'}
+	require.Equal(t, []string{"h2"}, parseALPNExtension(exact))
+	require.Nil(t, parseALPNExtension(append(exact, 0x00)))
+
+	opts := defaultOptsWithSNI("example.com")
+	opts.extensions = append(opts.extensions, tlsExtension{typ: extALPN, data: append(exact, 0x00)})
+	sni, alpn, _, err := PeekSNI(bufio.NewReader(bytes.NewReader(buildClientHello(opts))))
+	require.NoError(t, err)
+	require.Equal(t, "example.com", sni)
+	require.Nil(t, alpn)
 }
 
 func TestPeekSNI_LongHostname(t *testing.T) {
@@ -414,20 +539,20 @@ func TestPeekSNI_LongHostname(t *testing.T) {
 	opts.serverName = hostname
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, hostname, sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
 }
 
 func TestPeekSNI_SubdomainDots(t *testing.T) {
 	hostname := "deep.nested.sub.example.com"
 	data := buildClientHelloBytes(hostname)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, hostname, sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
 }
 
 func TestPeekSNI_MultipleExtensions(t *testing.T) {
@@ -440,16 +565,16 @@ func TestPeekSNI_MultipleExtensions(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
 }
 
 func TestPeekSNI_DoesNotConsumeBytes(t *testing.T) {
 	data := buildClientHelloBytes("example.com")
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, _, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
 	// P5: non-consumption.
@@ -470,7 +595,7 @@ func TestPeekSNI_NoSNIExtension(t *testing.T) {
 	opts.extensions = []tlsExtension{buildALPNExtension()}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrNoSNI)
 }
 
@@ -480,7 +605,7 @@ func TestPeekSNI_EmptySNIHostname(t *testing.T) {
 	opts.extensions = []tlsExtension{buildSNIExtension("")}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrNoSNI)
 }
 
@@ -492,7 +617,7 @@ func TestPeekSNI_SNIFirstExtension(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	sni, _, _, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "first.example.com", sni)
 }
@@ -507,7 +632,7 @@ func TestPeekSNI_SNILastExtension(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	sni, _, _, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "last.example.com", sni)
 }
@@ -525,9 +650,31 @@ func TestPeekSNI_MultipleServerNames(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
+	// RFC 6066 §3 allows one name per name_type. With two host names the
+	// filter and the server could act on different ones, so neither is used.
+	require.ErrorIs(t, err, ErrAmbiguousSNI)
+}
+
+// A second host name makes the list ambiguous even when it is not a valid
+// hostname itself; a name of another type does not.
+func TestPeekSNI_ServerNameListTypes(t *testing.T) {
+	type entry = struct {
+		nameType byte
+		name     string
+	}
+	build := func(names ...entry) []byte {
+		opts := defaultOpts()
+		opts.extensions = []tlsExtension{buildMultipleServerNames(names)}
+		return buildClientHello(opts)
+	}
+
+	_, _, _, err := PeekSNI(bufio.NewReader(bytes.NewReader(build(entry{0x00, "allowed.example.com"}, entry{0x00, "bad name!"}))))
+	require.ErrorIs(t, err, ErrAmbiguousSNI)
+
+	sni, _, _, err := PeekSNI(bufio.NewReader(bytes.NewReader(build(entry{0x00, "allowed.example.com"}, entry{0x01, "other-type"}))))
 	require.NoError(t, err)
-	require.Equal(t, "first.example.com", sni)
+	require.Equal(t, "allowed.example.com", sni)
 }
 
 func TestPeekSNI_NonHostNameType(t *testing.T) {
@@ -537,7 +684,7 @@ func TestPeekSNI_NonHostNameType(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrNoSNI)
 }
 
@@ -550,7 +697,7 @@ func TestPeekSNI_GREASEExtensions(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	sni, _, _, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
 }
@@ -560,7 +707,7 @@ func TestPeekSNI_LargeSessionID(t *testing.T) {
 	opts.sessionID = make([]byte, 32) // max session ID length
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	sni, _, _, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
 }
@@ -573,7 +720,7 @@ func TestPeekSNI_ManyCipherSuites(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	sni, _, _, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
 }
@@ -584,14 +731,14 @@ func TestPeekSNI_NoExtensions(t *testing.T) {
 	opts.extensions = []tlsExtension{} // empty extensions list
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrNoSNI)
 }
 
 func TestPeekSNI_TrailingDotHostname(t *testing.T) {
 	data := buildClientHelloBytes("example.com.")
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	sni, _, _, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni) // trailing dot stripped
 }
@@ -599,9 +746,33 @@ func TestPeekSNI_TrailingDotHostname(t *testing.T) {
 func TestPeekSNI_IPv4InSNI(t *testing.T) {
 	data := buildClientHelloBytes("1.2.3.4")
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
+	require.ErrorIs(t, err, ErrNoSNI, "IPv4 literal in SNI should be rejected per RFC 6066")
+}
+
+func TestPeekSNI_IPv6InSNI(t *testing.T) {
+	// "::1" contains colons which are rejected by isValidSNIHostname.
+	data := buildClientHelloBytes("::1")
+	br := bufio.NewReader(bytes.NewReader(data))
+	_, _, _, err := PeekSNI(br)
+	require.ErrorIs(t, err, ErrNoSNI)
+}
+
+func TestPeekSNI_IPv4MappedIPv6(t *testing.T) {
+	// "::ffff:1.2.3.4" contains colons, rejected by isValidSNIHostname.
+	data := buildClientHelloBytes("::ffff:1.2.3.4")
+	br := bufio.NewReader(bytes.NewReader(data))
+	_, _, _, err := PeekSNI(br)
+	require.ErrorIs(t, err, ErrNoSNI)
+}
+
+func TestPeekSNI_NotAnIP(t *testing.T) {
+	// "10.example.com" looks like it starts with an IP but is a valid hostname.
+	data := buildClientHelloBytes("10.example.com")
+	br := bufio.NewReader(bytes.NewReader(data))
+	sni, _, _, err := PeekSNI(br)
 	require.NoError(t, err)
-	require.Equal(t, "1.2.3.4", sni)
+	require.Equal(t, "10.example.com", sni, "hostname starting with digits should still be allowed")
 }
 
 // ---------------------------------------------------------------------------
@@ -615,10 +786,10 @@ func TestPeekSNI_FragmentedTLSRecords(t *testing.T) {
 	opts.fragmentAt = []int{30}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "fragmented.example.com", sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
 }
 
 func TestPeekSNI_ThreeFragments(t *testing.T) {
@@ -627,10 +798,10 @@ func TestPeekSNI_ThreeFragments(t *testing.T) {
 	opts.fragmentAt = []int{20, 50}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "three.fragments.example.com", sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
 }
 
 func TestPeekSNI_FragmentMidSNI(t *testing.T) {
@@ -649,10 +820,10 @@ func TestPeekSNI_FragmentMidSNI(t *testing.T) {
 	opts.fragmentAt = []int{splitPoint}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, peeked, err := PeekSNI(br)
+	sni, alpn, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, hostname, sni)
-	checkProperties(t, data, sni, peeked, err)
+	checkProperties(t, data, sni, alpn, peeked, err)
 }
 
 func TestPeekSNI_ECHExtension(t *testing.T) {
@@ -663,7 +834,7 @@ func TestPeekSNI_ECHExtension(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrECH)
 }
 
@@ -675,7 +846,7 @@ func TestPeekSNI_ECHWithSNI(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrECH)
 }
 
@@ -687,7 +858,7 @@ func TestPeekSNI_ESNILegacy(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrECH)
 }
 
@@ -698,19 +869,19 @@ func TestPeekSNI_ESNILegacy(t *testing.T) {
 func TestPeekSNI_NotTLS(t *testing.T) {
 	data := []byte("GET / HTTP/1.1\r\n")
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrNotTLS)
 }
 
 func TestPeekSNI_EmptyInput(t *testing.T) {
 	br := bufio.NewReader(bytes.NewReader(nil))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrNotTLS)
 }
 
 func TestPeekSNI_OneByte(t *testing.T) {
 	br := bufio.NewReader(bytes.NewReader([]byte{0x16}))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.Error(t, err)
 }
 
@@ -718,7 +889,7 @@ func TestPeekSNI_HeaderOnly(t *testing.T) {
 	// 5-byte TLS header with record length 0.
 	data := []byte{0x16, 0x03, 0x01, 0x00, 0x00}
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.Error(t, err)
 }
 
@@ -734,14 +905,14 @@ func TestPeekSNI_RecordLenOverflow(t *testing.T) {
 		data[i] = 0x01
 	}
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.Error(t, err, "should not panic with truncated data")
 }
 
 func TestPeekSNI_RecordLenZero(t *testing.T) {
 	data := []byte{0x16, 0x03, 0x01, 0x00, 0x00}
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrNotTLS)
 }
 
@@ -750,7 +921,7 @@ func TestPeekSNI_BadHandshakeType(t *testing.T) {
 	payload := []byte{0x02, 0x00, 0x00, 0x04, 0x03, 0x03, 0x00, 0x00}
 	data := wrapTLSRecord(payload, 0x0301)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrNotTLS)
 }
 
@@ -762,7 +933,7 @@ func TestPeekSNI_SessionIDLenOverflow(t *testing.T) {
 		data[43] = 0xFF
 	}
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.Error(t, err)
 }
 
@@ -774,27 +945,25 @@ func TestPeekSNI_CipherSuiteLenOverflow(t *testing.T) {
 		binary.BigEndian.PutUint16(data[44:46], 0xFFFF)
 	}
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.Error(t, err)
 }
 
 func TestPeekSNI_ExtLenOverflow(t *testing.T) {
+	// Start from a valid SNI extension, the last one in the ClientHello, and
+	// change only its declared length, so the extension bounds check is
+	// what rejects it.
 	opts := defaultOpts()
-	opts.extensions = []tlsExtension{
-		{typ: 0x0000, data: []byte{0x00}}, // short data
-	}
+	sniExt := buildSNIExtension("example.com")
+	opts.extensions = []tlsExtension{sniExt}
 	data := buildClientHello(opts)
-	// Find the extension length field and corrupt it.
-	// Extension is near the end: ext_type(2) + ext_len(2) + data(1).
-	// The ext_len is at -3 from end.
-	if len(data) > 10 {
-		// Corrupt the last extension's length.
-		pos := len(data) - 3
-		binary.BigEndian.PutUint16(data[pos:pos+2], 0xFFFF)
-	}
+	pos := len(data) - len(sniExt.data) - 2
+	require.Equal(t, uint16(len(sniExt.data)), binary.BigEndian.Uint16(data[pos:pos+2])) // #nosec G115
+	binary.BigEndian.PutUint16(data[pos:pos+2], 0xFFFF)
+
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
-	require.Error(t, err)
+	_, _, _, err := PeekSNI(br)
+	require.ErrorIs(t, err, ErrShortRead)
 }
 
 func TestPeekSNI_ExtsTotalLenOverflow(t *testing.T) {
@@ -805,12 +974,11 @@ func TestPeekSNI_ExtsTotalLenOverflow(t *testing.T) {
 	// For empty session ID: offset = 5 + 4 + 2 + 32 + 1 + (2 + 10) + (1 + 1) = 58
 	// The extensions total length is at offset 58.
 	off := 5 + 4 + 2 + 32 + 1 + 0 + 2 + len(opts.cipherSuites)*2 + 1 + len(opts.compressionMethods)
-	if off+2 <= len(data) {
-		binary.BigEndian.PutUint16(data[off:off+2], 0xFFFF)
-	}
+	require.Equal(t, uint16(len(data)-off-2), binary.BigEndian.Uint16(data[off:off+2])) // #nosec G115
+	binary.BigEndian.PutUint16(data[off:off+2], 0xFFFF)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
-	require.Error(t, err)
+	_, _, _, err := PeekSNI(br)
+	require.ErrorIs(t, err, ErrShortRead)
 }
 
 func TestPeekSNI_SNIInternalLenMismatch(t *testing.T) {
@@ -825,27 +993,33 @@ func TestPeekSNI_SNIInternalLenMismatch(t *testing.T) {
 	opts.extensions = []tlsExtension{{typ: 0x0000, data: buf.Bytes()}}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.Error(t, err)
 }
 
 func TestPeekSNI_TruncatedMidExtension(t *testing.T) {
 	data := buildClientHelloBytes("example.com")
-	// Truncate 5 bytes from the end (mid-extension).
-	if len(data) > 10 {
-		data = data[:len(data)-5]
-		// Also fix the record length.
-		binary.BigEndian.PutUint16(data[3:5], uint16(len(data)-5))
-	}
+	// Truncate 5 bytes from the end (mid-extension), and shorten the record
+	// and handshake lengths to match, so the record walk completes and the
+	// extension parser is what finds the missing bytes. The extension
+	// lengths are left as they were.
+	data = data[:len(data)-5]
+	binary.BigEndian.PutUint16(data[3:5], uint16(len(data)-5)) // #nosec G115
+	hsLen := len(data) - 5 - 4
+	data[6], data[7], data[8] = byte(hsLen>>16), byte(hsLen>>8), byte(hsLen) // #nosec G115
+	// A following non-handshake record: had the handshake length been left
+	// long, the walk would read this header and fail with ErrNotTLS instead.
+	data = append(data, 0x17, 0x03, 0x03, 0x00, 0x01, 0x00)
+
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
-	require.Error(t, err)
+	_, _, _, err := PeekSNI(br)
+	require.ErrorIs(t, err, ErrShortRead)
 }
 
 func TestPeekSNI_AllZeros(t *testing.T) {
 	data := make([]byte, 500)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrNotTLS)
 }
 
@@ -862,7 +1036,7 @@ func TestPeekSNI_MaxRecordLen(t *testing.T) {
 	copy(padded, hsPayload)
 	data := wrapTLSRecord(padded, 0x0301)
 	br := bufio.NewReaderSize(bytes.NewReader(data), len(data)+1)
-	sni, _, err := PeekSNI(br)
+	sni, _, _, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
 }
@@ -872,7 +1046,7 @@ func TestPeekSNI_OverMaxRecordLen(t *testing.T) {
 	data = append(data, byte(16385>>8), byte(16385&0xFF))
 	data = append(data, make([]byte, 100)...)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 	require.ErrorIs(t, err, ErrNotTLS)
 }
 
@@ -887,7 +1061,7 @@ func TestPeekSNI_FuzzRandom(t *testing.T) {
 		data := make([]byte, size)
 		rng.Read(data)
 		br := bufio.NewReader(bytes.NewReader(data))
-		PeekSNI(br) // must not panic
+		_, _, _, _ = PeekSNI(br) // must not panic
 	}
 }
 
@@ -919,13 +1093,13 @@ func TestPeekSNI_FuzzMutated(t *testing.T) {
 		}
 
 		br := bufio.NewReader(bytes.NewReader(mutated))
-		sni, _, err := PeekSNI(br) // must not panic
+		sni, _, _, err := PeekSNI(br) // must not panic
 		if err == nil {
 			require.NotEmpty(t, sni, "P2: sni must be non-empty on success")
 		}
 		if err != nil {
 			require.True(t,
-				errors.Is(err, ErrNotTLS) || errors.Is(err, ErrNoSNI) || errors.Is(err, ErrECH) || errors.Is(err, ErrShortRead),
+				isPeekSNIError(err),
 				"P3: unexpected error type: %v", err)
 		}
 	}
@@ -994,7 +1168,7 @@ func FuzzPeekSNI(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		br := bufio.NewReader(bytes.NewReader(data))
-		sni, _, err := PeekSNI(br)
+		sni, _, _, err := PeekSNI(br)
 		if err == nil {
 			require.NotEmpty(t, sni, "P2: non-empty on success")
 			// P4 (printable ASCII) is not enforced here — the parser returns
@@ -1010,12 +1184,11 @@ func FuzzPeekSNI(f *testing.F) {
 
 func TestPeekSNI_Idempotent(t *testing.T) {
 	data := buildClientHelloBytes("idempotent.example.com")
-	// Call PeekSNI twice on the same data.
-	br1 := bufio.NewReader(bytes.NewReader(data))
-	sni1, peeked1, err1 := PeekSNI(br1)
-
-	br2 := bufio.NewReader(bytes.NewReader(data))
-	sni2, peeked2, err2 := PeekSNI(br2)
+	// Call PeekSNI twice on the same reader: the second call sees the bytes
+	// the first one left buffered.
+	br := bufio.NewReader(bytes.NewReader(data))
+	sni1, _, peeked1, err1 := PeekSNI(br)
+	sni2, _, peeked2, err2 := PeekSNI(br)
 
 	require.Equal(t, sni1, sni2, "P6: idempotent — same SNI")
 	require.Equal(t, peeked1, peeked2, "P6: idempotent — same peeked count")
@@ -1040,7 +1213,7 @@ func TestPeekSNI_DifferentialVsCryptoTLS(t *testing.T) {
 
 			// Our parser.
 			br := bufio.NewReader(bytes.NewReader(data))
-			ourSNI, _, ourErr := PeekSNI(br)
+			ourSNI, _, _, ourErr := PeekSNI(br)
 			require.NoError(t, ourErr)
 			require.Equal(t, hostname, ourSNI)
 
@@ -1101,7 +1274,7 @@ func TestPeekSNI_CurlCapture(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	sni, _, _, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
 }
@@ -1128,7 +1301,7 @@ func TestPeekSNI_ChromeCapture(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	sni, _, _, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "www.google.com", sni)
 }
@@ -1183,7 +1356,7 @@ func TestPeekSNI_RealCurlHex(t *testing.T) {
 		t.Fatalf("invalid hex: %v", err)
 	}
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, parseErr := PeekSNI(br)
+	sni, _, _, parseErr := PeekSNI(br)
 	require.NoError(t, parseErr)
 	require.Equal(t, "example.com", sni)
 }
@@ -1207,13 +1380,11 @@ func TestPeekSNI_DuplicateSNIExtensions(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 
-	// Parser uses the first SNI extension found, ignoring duplicates.
-	// This prevents an attacker from placing an allowed domain first
-	// (which some servers use) and a different one second.
-	require.NoError(t, err)
-	require.Equal(t, "allowed.example.com", sni)
+	// The filter and the server could act on different extensions, so a
+	// ClientHello with two is rejected rather than judged by either name.
+	require.ErrorIs(t, err, ErrAmbiguousSNI)
 }
 
 // TestPeekSNI_NullByteInHostname verifies that null bytes embedded in the
@@ -1226,7 +1397,7 @@ func TestPeekSNI_NullByteInHostname(t *testing.T) {
 	opts.serverName = hostname
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 
 	// Null bytes are rejected by hostname validation — connection will be blocked.
 	require.ErrorIs(t, err, ErrNoSNI)
@@ -1254,7 +1425,7 @@ func TestPeekSNI_ControlCharsInHostname(t *testing.T) {
 			opts.serverName = tc.hostname
 			data := buildClientHello(opts)
 			br := bufio.NewReader(bytes.NewReader(data))
-			_, _, err := PeekSNI(br)
+			_, _, _, err := PeekSNI(br)
 
 			// Control characters are rejected by hostname validation.
 			require.ErrorIs(t, err, ErrNoSNI)
@@ -1270,7 +1441,7 @@ func TestPeekSNI_TrailingDotNormalized(t *testing.T) {
 	opts.serverName = "example.com."
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	sni, _, err := PeekSNI(br)
+	sni, _, _, err := PeekSNI(br)
 	require.NoError(t, err)
 	// Trailing dot is stripped during parsing — no regex mismatch.
 	require.Equal(t, "example.com", sni)
@@ -1288,7 +1459,7 @@ func TestPeekSNI_HighBytesInHostname(t *testing.T) {
 	opts.serverName = hostname
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 
 	// Non-ASCII bytes are rejected by hostname validation.
 	require.ErrorIs(t, err, ErrNoSNI)
@@ -1304,7 +1475,7 @@ func TestPeekSNI_HomoglyphAttack(t *testing.T) {
 	opts.serverName = hostname
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 
 	// Non-ASCII bytes (UTF-8 encoded Cyrillic) are rejected.
 	require.ErrorIs(t, err, ErrNoSNI)
@@ -1333,7 +1504,7 @@ func TestPeekSNI_IntermediateESNIDraftCodes(t *testing.T) {
 			}
 			data := buildClientHello(opts)
 			br := bufio.NewReader(bytes.NewReader(data))
-			sni, _, err := PeekSNI(br)
+			sni, _, _, err := PeekSNI(br)
 
 			// These intermediate draft codes are NOT detected as ECH —
 			// the parser only checks 0xfe0d and 0xffce.
@@ -1362,7 +1533,7 @@ func TestPeekSNI_ECHGrease(t *testing.T) {
 	}
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, err := PeekSNI(br)
+	_, _, _, err := PeekSNI(br)
 
 	require.ErrorIs(t, err, ErrECH,
 		"GREASE ECH must be detected — outer SNI is not trustworthy")
@@ -1441,4 +1612,233 @@ func TestMatchesAllowlist_CaseInsensitivity(t *testing.T) {
 	flexible := []*regexp.Regexp{regexp.MustCompile(`(?i)^example\.com$`)}
 	require.True(t, MatchesAllowlist("Example.COM", flexible))
 	require.True(t, MatchesAllowlist("EXAMPLE.COM", flexible))
+}
+
+// ---------------------------------------------------------------------------
+// K. Case normalization tests
+// ---------------------------------------------------------------------------
+
+func TestPeekSNI_MixedCaseNormalized(t *testing.T) {
+	data := buildClientHelloBytes("Example.COM")
+	br := bufio.NewReader(bytes.NewReader(data))
+	sni, _, _, err := PeekSNI(br)
+	require.NoError(t, err)
+	require.Equal(t, "example.com", sni, "mixed-case SNI should be lowercased by parser")
+
+	// Strict lowercase regex now matches because parser normalizes.
+	strict := []*regexp.Regexp{regexp.MustCompile(`^example\.com$`)}
+	require.True(t, MatchesAllowlist(sni, strict))
+}
+
+func TestPeekSNI_AllUpperCaseNormalized(t *testing.T) {
+	data := buildClientHelloBytes("EXAMPLE.COM")
+	br := bufio.NewReader(bytes.NewReader(data))
+	sni, _, _, err := PeekSNI(br)
+	require.NoError(t, err)
+	require.Equal(t, "example.com", sni)
+}
+
+// ---------------------------------------------------------------------------
+// L. ALPN extraction tests
+// ---------------------------------------------------------------------------
+
+func TestPeekSNI_ALPNExtracted(t *testing.T) {
+	opts := defaultOpts()
+	opts.extensions = []tlsExtension{
+		buildSNIExtension("example.com"),
+		buildALPNExtension(), // "h2", "http/1.1"
+	}
+	data := buildClientHello(opts)
+	br := bufio.NewReader(bytes.NewReader(data))
+	sni, alpn, _, err := PeekSNI(br)
+	require.NoError(t, err)
+	require.Equal(t, "example.com", sni)
+	require.Equal(t, []string{"h2", "http/1.1"}, alpn)
+}
+
+func TestPeekSNI_NoALPN(t *testing.T) {
+	opts := defaultOpts()
+	opts.extensions = []tlsExtension{
+		buildSNIExtension("example.com"),
+	}
+	data := buildClientHello(opts)
+	br := bufio.NewReader(bytes.NewReader(data))
+	sni, alpn, _, err := PeekSNI(br)
+	require.NoError(t, err)
+	require.Equal(t, "example.com", sni)
+	require.Nil(t, alpn)
+}
+
+func TestPeekSNI_ALPNMalformed(t *testing.T) {
+	opts := defaultOpts()
+	// ALPN extension with truncated data (list length says 100 but only 2 bytes)
+	opts.extensions = []tlsExtension{
+		buildSNIExtension("example.com"),
+		{typ: 0x0010, data: []byte{0x00, 0x64, 0x02}}, // list length 100 but only 1 byte of data
+	}
+	data := buildClientHello(opts)
+	br := bufio.NewReader(bytes.NewReader(data))
+	sni, alpn, _, err := PeekSNI(br)
+	require.NoError(t, err)
+	require.Equal(t, "example.com", sni)
+	require.Nil(t, alpn) // malformed ALPN returns nil, no error
+}
+
+func TestParseALPNExtension(t *testing.T) {
+	cases := []struct {
+		name     string
+		data     []byte
+		expected []string
+	}{
+		{
+			name: "H2AndHTTP11",
+			data: func() []byte {
+				ext := buildALPNExtension()
+				return ext.data
+			}(),
+			expected: []string{"h2", "http/1.1"},
+		},
+		{
+			name:     "Empty",
+			data:     []byte{},
+			expected: nil,
+		},
+		{
+			name:     "TooShort",
+			data:     []byte{0x00},
+			expected: nil,
+		},
+		{
+			name:     "ZeroLength",
+			data:     []byte{0x00, 0x00},
+			expected: nil,
+		},
+		{
+			name:     "ListLenOverflow",
+			data:     []byte{0xFF, 0xFF},
+			expected: nil,
+		},
+		{
+			name: "SingleProtocol",
+			data: func() []byte {
+				var buf bytes.Buffer
+				proto := "h2"
+				var list bytes.Buffer
+				list.WriteByte(byte(len(proto)))
+				list.WriteString(proto)
+				binary.Write(&buf, binary.BigEndian, uint16(list.Len()))
+				buf.Write(list.Bytes())
+				return buf.Bytes()
+			}(),
+			expected: []string{"h2"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseALPNExtension(tc.data)
+			require.Equal(t, tc.expected, got)
+		})
+	}
+}
+// helloBody returns the ClientHello body (after the handshake header) that
+// buildClientHello produces for opts in a single record.
+func helloBody(opts clientHelloOpts) []byte {
+	return buildClientHello(opts)[5+4:]
+}
+
+// wrapHelloBody wraps a ClientHello body in a handshake header and a single
+// TLS record.
+func wrapHelloBody(body []byte) []byte {
+	hs := []byte{0x01, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))} // #nosec G115
+	return wrapTLSRecord(append(hs, body...), 0x0301)
+}
+
+// A server_name list must fill its extension exactly: a valid name followed
+// by bytes outside the declared list, or by a partial entry header, is
+// malformed framing and its name is not used.
+func TestPeekSNI_ServerNameListFraming(t *testing.T) {
+	name := []byte("allowed.example.com")
+	entry := append([]byte{0x00, byte(len(name) >> 8), byte(len(name))}, name...) // #nosec G115
+
+	trailing := buildSNIExtension("allowed.example.com")
+	trailing.data = append(trailing.data, 0x00)
+
+	partialList := append(append([]byte{}, entry...), 0x00, 0x00)
+	partial := tlsExtension{typ: 0x0000, data: append([]byte{byte(len(partialList) >> 8), byte(len(partialList))}, partialList...)} // #nosec G115
+
+	for label, ext := range map[string]tlsExtension{
+		"bytes after the declared list": trailing,
+		"partial entry header":          partial,
+	} {
+		t.Run(label, func(t *testing.T) {
+			opts := defaultOpts()
+			opts.extensions = []tlsExtension{ext}
+			sni, _, _, err := PeekSNI(bufio.NewReader(bytes.NewReader(buildClientHello(opts))))
+			require.Empty(t, sni)
+			require.ErrorIs(t, err, ErrNoSNI)
+		})
+	}
+}
+
+// The extensions block must end exactly where the ClientHello ends, and
+// every extension must have a complete header.
+func TestPeekSNI_ExtensionsFraming(t *testing.T) {
+	opts := defaultOpts()
+	opts.serverName = "allowed.example.com"
+	body := helloBody(opts)
+
+	t.Run("bytes after the extensions block", func(t *testing.T) {
+		malformed := append(append([]byte{}, body...), 0x00)
+		sni, _, _, err := PeekSNI(bufio.NewReader(bytes.NewReader(wrapHelloBody(malformed))))
+		require.Empty(t, sni)
+		require.ErrorIs(t, err, ErrNotTLS)
+	})
+
+	t.Run("partial extension header", func(t *testing.T) {
+		malformed := append(append([]byte{}, body...), 0xaa, 0xbb)
+		extsLen := 4 + len(buildSNIExtension(opts.serverName).data)
+		lenAt := len(body) - extsLen - 2
+		binary.BigEndian.PutUint16(malformed[lenAt:], uint16(extsLen+2)) // #nosec G115
+		sni, _, _, err := PeekSNI(bufio.NewReader(bytes.NewReader(wrapHelloBody(malformed))))
+		require.Empty(t, sni)
+		require.ErrorIs(t, err, ErrNotTLS)
+	})
+}
+
+// PeekSNI must not look past maxClientHelloWireLen even when the reader's
+// buffer is larger than the limit: records that reach the limit without
+// completing the handshake end the parse there.
+func TestPeekSNI_StopsAtWireLimitWithLargeReader(t *testing.T) {
+	const records = maxClientHelloRecords + 1
+	hsLen := maxClientHelloLen
+	payload := make([]byte, hsLen-1) // the handshake stays incomplete
+	payload[0] = 0x01                // ClientHello
+	payload[1] = byte(hsLen >> 16)   // #nosec G115
+	payload[2] = byte(hsLen >> 8)    // #nosec G115
+	payload[3] = byte(hsLen)         // #nosec G115
+
+	var wire []byte
+	per := len(payload) / records
+	for i := 0; i < records; i++ {
+		end := (i + 1) * per
+		if i == records-1 {
+			end = len(payload)
+		}
+		wire = append(wire, wrapTLSRecord(payload[i*per:end], 0x0301)...)
+	}
+	require.Equal(t, maxClientHelloWireLen, len(wire), "test records must end exactly at the limit")
+	// Another record follows, so a large reader has bytes past the limit.
+	wire = append(wire, wrapTLSRecord([]byte{0x00}, 0x0301)...)
+
+	br := bufio.NewReaderSize(bytes.NewReader(wire), 2*maxClientHelloWireLen)
+	_, _, peeked, err := PeekSNI(br)
+	require.ErrorIs(t, err, ErrNotTLS)
+	require.LessOrEqual(t, peeked, maxClientHelloWireLen)
+}
+
+// isPeekSNIError reports whether err is one of the errors PeekSNI documents.
+func isPeekSNIError(err error) bool {
+	return errors.Is(err, ErrNotTLS) || errors.Is(err, ErrNoSNI) || errors.Is(err, ErrECH) ||
+		errors.Is(err, ErrShortRead) || errors.Is(err, ErrAmbiguousSNI)
 }

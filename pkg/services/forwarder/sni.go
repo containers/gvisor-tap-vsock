@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"errors"
+	"net"
 	"regexp"
 	"strings"
 )
@@ -19,6 +20,9 @@ var (
 	ErrECH = errors.New("encrypted client hello detected")
 	// ErrShortRead is returned when the data is too short to parse.
 	ErrShortRead = errors.New("short read")
+	// ErrAmbiguousSNI is returned when a ClientHello names more than one
+	// host: two server_name extensions, or two host_name entries in one.
+	ErrAmbiguousSNI = errors.New("more than one SNI host name")
 )
 
 const (
@@ -31,9 +35,20 @@ const (
 	// This prevents an attacker from forcing huge Peek calls via a
 	// crafted 3-byte length field (which could encode up to 16 MB).
 	maxClientHelloLen = 65536
+	// maxClientHelloRecords is how many TLS records a ClientHello of
+	// maxClientHelloLen may be split into. Each record adds a 5-byte header
+	// on the wire.
+	maxClientHelloRecords = 64
+	// maxClientHelloWireLen bounds the bytes read to find the whole
+	// ClientHello: the handshake header and maximum body plus the record
+	// headers allowed for above. Smaller ClientHellos may use more, smaller
+	// records within the same total. The TCP forwarder sizes its buffer to
+	// this, so anything that fits is never cut short.
+	maxClientHelloWireLen = 4 + maxClientHelloLen + 5*maxClientHelloRecords
 
 	// TLS extension types
 	extServerName           = 0x0000
+	extALPN                 = 0x0010
 	extEncryptedClientHello = 0xfe0d
 	extLegacyESNI           = 0xffce
 
@@ -42,202 +57,159 @@ const (
 )
 
 // PeekSNI peeks at TLS ClientHello bytes from br without consuming them,
-// extracts the SNI hostname. It returns the hostname, the number of bytes
-// peeked, and any error. The bufio.Reader is left with all peeked bytes
-// available for subsequent reads.
+// extracts the SNI hostname and ALPN protocol list. It returns the hostname,
+// ALPN protocols, the number of bytes peeked, and any error. The bufio.Reader
+// is left with all peeked bytes available for subsequent reads.
 //
 // The parser handles ClientHello messages split across multiple TLS records
 // (TLS record fragmentation), detects ECH/ESNI extensions, and performs
 // bounds checking at every field boundary.
-func PeekSNI(br *bufio.Reader) (sni string, peeked int, err error) {
+func PeekSNI(br *bufio.Reader) (sni string, alpn []string, peeked int, err error) {
 	// Peek at the first byte to check if it looks like TLS.
 	hdr, err := br.Peek(1)
 	if err != nil || len(hdr) < 1 {
-		return "", 0, ErrNotTLS
+		return "", nil, 0, ErrNotTLS
 	}
 	if hdr[0] != tlsContentTypeHandshake {
-		return "", 1, ErrNotTLS
+		return "", nil, 1, ErrNotTLS
 	}
 
-	// Peek at the first TLS record header (5 bytes).
-	hdr, err = br.Peek(5)
-	if err != nil || len(hdr) < 5 {
-		return "", len(hdr), ErrShortRead
-	}
-
-	recordLen := int(binary.BigEndian.Uint16(hdr[3:5]))
-	if recordLen == 0 || recordLen > tlsMaxRecordLen {
-		return "", 5, ErrNotTLS
-	}
-
-	// Peek the entire first TLS record.
-	totalPeeked := 5 + recordLen
-	data, err := br.Peek(totalPeeked)
-	if err != nil || len(data) < totalPeeked {
-		return "", len(data), ErrShortRead
-	}
-
-	// The handshake payload starts at offset 5.
-	// We need at least 4 bytes for handshake type (1) + length (3).
-	payload := data[5:]
-	if len(payload) < 4 {
-		return "", totalPeeked, ErrNotTLS
-	}
-
-	if payload[0] != tlsHandshakeClientHello {
-		return "", totalPeeked, ErrNotTLS
-	}
-
-	// Handshake message length (3 bytes, big-endian).
-	hsLen := int(payload[1])<<16 | int(payload[2])<<8 | int(payload[3])
-	if hsLen > maxClientHelloLen {
-		return "", totalPeeked, ErrNotTLS
-	}
-
-	// The handshake message body starts at payload[4:].
-	// If hsLen > len(payload)-4, the ClientHello spans multiple TLS records.
-	hsBody := payload[4:]
-
-	for len(hsBody) < hsLen {
-		// Need more data from subsequent TLS records.
-		// Peek the next record header.
-		nextHdrEnd := totalPeeked + 5
-		data, err = br.Peek(nextHdrEnd)
-		if err != nil || len(data) < nextHdrEnd {
-			return "", len(data), ErrShortRead
+	// Walk the TLS records and collect their payloads until the whole
+	// handshake message is available. Each payload is appended once. The
+	// 4-byte handshake header (type and length) may itself be split across
+	// records.
+	var hs []byte
+	hsLen := -1
+	totalPeeked := 0
+	for hsLen < 0 || len(hs) < 4+hsLen {
+		hdrEnd := totalPeeked + 5
+		// Check the limit before peeking: a caller's reader may buffer
+		// more than the limit.
+		if hdrEnd > maxClientHelloWireLen {
+			return "", nil, totalPeeked, ErrNotTLS
+		}
+		data, err := br.Peek(hdrEnd)
+		if err != nil || len(data) < hdrEnd {
+			return "", nil, len(data), ErrShortRead
+		}
+		recHdr := data[totalPeeked:hdrEnd]
+		if recHdr[0] != tlsContentTypeHandshake {
+			return "", nil, hdrEnd, ErrNotTLS
+		}
+		recLen := int(binary.BigEndian.Uint16(recHdr[3:5]))
+		if recLen == 0 || recLen > tlsMaxRecordLen {
+			return "", nil, hdrEnd, ErrNotTLS
 		}
 
-		nextHdr := data[totalPeeked:]
-		if nextHdr[0] != tlsContentTypeHandshake {
-			return "", nextHdrEnd, ErrNotTLS
+		recEnd := hdrEnd + recLen
+		// Refuse framing past the wire-size limit outright: callers size
+		// their buffer to it, so peeking further would only fail as a
+		// short read.
+		if recEnd > maxClientHelloWireLen {
+			return "", nil, hdrEnd, ErrNotTLS
 		}
-
-		nextRecordLen := int(binary.BigEndian.Uint16(nextHdr[3:5]))
-		if nextRecordLen == 0 || nextRecordLen > tlsMaxRecordLen {
-			return "", nextHdrEnd, ErrNotTLS
+		data, err = br.Peek(recEnd)
+		if err != nil || len(data) < recEnd {
+			return "", nil, len(data), ErrShortRead
 		}
+		hs = append(hs, data[hdrEnd:recEnd]...)
+		totalPeeked = recEnd
 
-		nextEnd := totalPeeked + 5 + nextRecordLen
-		data, err = br.Peek(nextEnd)
-		if err != nil || len(data) < nextEnd {
-			return "", len(data), ErrShortRead
+		if hsLen < 0 && len(hs) >= 4 {
+			if hs[0] != tlsHandshakeClientHello {
+				return "", nil, totalPeeked, ErrNotTLS
+			}
+			// Handshake message length (3 bytes, big-endian).
+			hsLen = int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+			if hsLen > maxClientHelloLen {
+				return "", nil, totalPeeked, ErrNotTLS
+			}
 		}
-
-		// Append the new record's payload to hsBody.
-		// We need to reassemble from scratch since Peek returns the full buffer.
-		totalPeeked = nextEnd
-		hsBody = reassembleHandshake(data)
 	}
 
-	// Truncate hsBody to exactly hsLen.
-	if len(hsBody) < hsLen {
-		return "", totalPeeked, ErrShortRead
-	}
-	hsBody = hsBody[:hsLen]
-
-	sni, err = parseClientHello(hsBody)
-	return sni, totalPeeked, err
-}
-
-// reassembleHandshake extracts and concatenates all TLS record payloads from
-// the raw peeked data, then skips the 4-byte handshake header to return the
-// handshake message body. Only records with content type Handshake (0x16)
-// contribute to the assembled payload.
-func reassembleHandshake(data []byte) []byte {
-	var assembled []byte
-	off := 0
-	for off+5 <= len(data) {
-		if data[off] != tlsContentTypeHandshake {
-			break // stop on non-handshake record
-		}
-		recLen := int(binary.BigEndian.Uint16(data[off+3 : off+5]))
-		payloadStart := off + 5
-		payloadEnd := payloadStart + recLen
-		if payloadEnd > len(data) {
-			payloadEnd = len(data)
-		}
-		assembled = append(assembled, data[payloadStart:payloadEnd]...)
-		off = payloadEnd
-	}
-	// Skip the 4-byte handshake header (type + length).
-	if len(assembled) > 4 {
-		return assembled[4:]
-	}
-	return nil
+	sni, alpn, err = parseClientHello(hs[4 : 4+hsLen])
+	return sni, alpn, totalPeeked, err
 }
 
 // parseClientHello parses the ClientHello body (after the 4-byte handshake
-// header) and extracts the SNI hostname. It returns ErrECH if an ECH or
-// legacy ESNI extension is found, and ErrNoSNI if no SNI is present.
-func parseClientHello(body []byte) (string, error) {
+// header) and extracts the SNI hostname and ALPN protocols. It returns ErrECH
+// if an ECH or legacy ESNI extension is found, and ErrNoSNI if no SNI is
+// present.
+func parseClientHello(body []byte) (string, []string, error) {
 	off := 0
 
 	// Version (2 bytes).
 	if off+2 > len(body) {
-		return "", ErrShortRead
+		return "", nil, ErrShortRead
 	}
 	off += 2
 
 	// Random (32 bytes).
 	if off+32 > len(body) {
-		return "", ErrShortRead
+		return "", nil, ErrShortRead
 	}
 	off += 32
 
 	// Session ID (variable length, 1-byte length prefix).
 	if off+1 > len(body) {
-		return "", ErrShortRead
+		return "", nil, ErrShortRead
 	}
 	sidLen := int(body[off])
 	off++
 	if off+sidLen > len(body) {
-		return "", ErrShortRead
+		return "", nil, ErrShortRead
 	}
 	off += sidLen
 
 	// Cipher Suites (variable length, 2-byte length prefix).
 	if off+2 > len(body) {
-		return "", ErrShortRead
+		return "", nil, ErrShortRead
 	}
 	csLen := int(binary.BigEndian.Uint16(body[off : off+2]))
 	off += 2
 	if off+csLen > len(body) {
-		return "", ErrShortRead
+		return "", nil, ErrShortRead
 	}
 	off += csLen
 
 	// Compression Methods (variable length, 1-byte length prefix).
 	if off+1 > len(body) {
-		return "", ErrShortRead
+		return "", nil, ErrShortRead
 	}
 	cmLen := int(body[off])
 	off++
 	if off+cmLen > len(body) {
-		return "", ErrShortRead
+		return "", nil, ErrShortRead
 	}
 	off += cmLen
 
 	// Extensions (2-byte total length prefix).
 	if off+2 > len(body) {
 		// No extensions at all.
-		return "", ErrNoSNI
+		return "", nil, ErrNoSNI
 	}
 	extsLen := int(binary.BigEndian.Uint16(body[off : off+2]))
 	off += 2
 	if off+extsLen > len(body) {
-		return "", ErrShortRead
+		return "", nil, ErrShortRead
+	}
+	// Extensions are the last field: the block must end the ClientHello.
+	if off+extsLen != len(body) {
+		return "", nil, ErrNotTLS
 	}
 
 	extsEnd := off + extsLen
 	var foundSNI string
+	var foundALPN []string
 	hasECH := false
+	sawServerName := false
 
 	for off+4 <= extsEnd {
 		extType := binary.BigEndian.Uint16(body[off : off+2])
 		extLen := int(binary.BigEndian.Uint16(body[off+2 : off+4]))
 		off += 4
 		if off+extLen > extsEnd {
-			return "", ErrShortRead
+			return "", nil, ErrShortRead
 		}
 		extData := body[off : off+extLen]
 
@@ -245,24 +217,39 @@ func parseClientHello(body []byte) (string, error) {
 		case extEncryptedClientHello, extLegacyESNI:
 			hasECH = true
 		case extServerName:
-			if foundSNI == "" {
-				name, err := parseSNIExtension(extData)
-				if err == nil && name != "" {
-					foundSNI = name
-				}
+			// TLS allows each extension once (RFC 8446 §4.2). With two,
+			// the filter and the server could act on different names.
+			if sawServerName {
+				return "", nil, ErrAmbiguousSNI
+			}
+			sawServerName = true
+			name, err := parseSNIExtension(extData)
+			if errors.Is(err, ErrAmbiguousSNI) {
+				return "", nil, err
+			}
+			if err == nil {
+				foundSNI = name
+			}
+		case extALPN:
+			if foundALPN == nil {
+				foundALPN = parseALPNExtension(extData)
 			}
 		}
 
 		off += extLen
 	}
+	// A partial extension header at the end is malformed framing.
+	if off != extsEnd {
+		return "", nil, ErrNotTLS
+	}
 
 	if hasECH {
-		return "", ErrECH
+		return "", nil, ErrECH
 	}
 	if foundSNI == "" {
-		return "", ErrNoSNI
+		return "", nil, ErrNoSNI
 	}
-	return foundSNI, nil
+	return foundSNI, foundALPN, nil
 }
 
 // parseSNIExtension parses the server_name extension data and returns the
@@ -275,7 +262,16 @@ func parseSNIExtension(data []byte) (string, error) {
 	if 2+listLen > len(data) {
 		return "", ErrShortRead
 	}
+	// The list is the whole extension (RFC 6066 §3).
+	if 2+listLen != len(data) {
+		return "", ErrNoSNI
+	}
 
+	// Read the whole list first: RFC 6066 §3 allows one name per name_type,
+	// and with two host names the filter and the server could act on
+	// different ones.
+	var hostname []byte
+	sawHostName := false
 	off := 2
 	end := 2 + listLen
 	for off+3 <= end {
@@ -286,25 +282,71 @@ func parseSNIExtension(data []byte) (string, error) {
 			return "", ErrShortRead
 		}
 		if nameType == sniNameTypeHostName {
-			hostname := string(data[off : off+nameLen])
-			if hostname == "" {
-				return "", nil
+			if sawHostName {
+				return "", ErrAmbiguousSNI
 			}
-			// Normalize: strip trailing dot (FQDN form).
-			hostname = strings.TrimSuffix(hostname, ".")
-			if hostname == "" {
-				return "", nil
-			}
-			// Reject hostnames with invalid characters (null bytes,
-			// control chars, non-ASCII). Valid: [a-zA-Z0-9._-]
-			if !isValidSNIHostname(hostname) {
-				return "", nil
-			}
-			return hostname, nil
+			sawHostName = true
+			hostname = data[off : off+nameLen]
 		}
 		off += nameLen
 	}
-	return "", nil
+	// A partial entry header at the end is malformed framing.
+	if off != end {
+		return "", ErrNoSNI
+	}
+	return validSNIHostname(string(hostname)), nil
+}
+
+// validSNIHostname returns the policy form of a host_name entry: lowercased,
+// without a trailing dot. It returns "" for names that cannot be used:
+// empty, with invalid characters, or IP literals.
+func validSNIHostname(hostname string) string {
+	// Normalize: strip trailing dot (FQDN form).
+	hostname = strings.TrimSuffix(hostname, ".")
+	if hostname == "" {
+		return ""
+	}
+	// Reject hostnames with invalid characters (null bytes, control chars,
+	// non-ASCII). Valid: [a-zA-Z0-9._-]. This must run on the raw bytes:
+	// lowercasing first would turn some non-ASCII characters, such as
+	// U+212A KELVIN SIGN, into ASCII.
+	if !isValidSNIHostname(hostname) {
+		return ""
+	}
+	// DNS is case-insensitive (RFC 4343).
+	hostname = strings.ToLower(hostname)
+	// Reject IP literals per RFC 6066 §3: "Literal IPv4 and IPv6 addresses
+	// are not permitted in HostName."
+	if net.ParseIP(hostname) != nil {
+		return ""
+	}
+	return hostname
+}
+
+// parseALPNExtension parses the ALPN extension data and returns the list of
+// protocol names. Returns nil on malformed data (no error, just no ALPN).
+func parseALPNExtension(data []byte) []string {
+	if len(data) < 2 {
+		return nil
+	}
+	// The protocol list is the whole extension (RFC 7301 §3.1).
+	list := data[2:]
+	if int(binary.BigEndian.Uint16(data[0:2])) != len(list) {
+		return nil
+	}
+
+	var protocols []string
+	for len(list) > 0 {
+		nameLen := int(list[0])
+		list = list[1:]
+		// RFC 7301 protocol names are at least one byte long.
+		if nameLen == 0 || nameLen > len(list) {
+			return nil
+		}
+		protocols = append(protocols, string(list[:nameLen]))
+		list = list[nameLen:]
+	}
+	return protocols
 }
 
 // isValidSNIHostname checks that s contains only characters valid in a DNS
