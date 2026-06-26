@@ -92,12 +92,18 @@ func decompressXZ(src string, output io.Writer) error {
 		return err
 	}
 	cmd.Stderr = os.Stderr
-	go func() {
-		if _, err := io.Copy(output, stdOut); err != nil {
-			logrus.Error(err)
-		}
-	}()
-	return cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// Copy all of the output before waiting: Wait closes the pipe, which
+	// would cut the copy short and cache a truncated image.
+	if _, err := io.Copy(output, stdOut); err != nil {
+		// Stop xzcat, which would otherwise block writing to the pipe.
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("extracting %s: %w", src, err)
+	}
+	return cmd.Wait()
 }
 
 func decompressGZ(src string, output io.Writer) error {
