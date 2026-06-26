@@ -60,6 +60,23 @@ func (rw *responseWriter) Write(b []byte) (int, error) {
 	return rw.ResponseWriter.Write(b)
 }
 
+// Flush is needed for streaming endpoints like /services/filter/events.
+func (rw *responseWriter) Flush() {
+	_ = rw.FlushError()
+}
+
+// FlushError flushes the underlying writer and returns its error, so that
+// http.ResponseController callers can tell when a stream's client has gone.
+func (rw *responseWriter) FlushError() error {
+	return http.NewResponseController(rw.ResponseWriter).Flush()
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer, for
+// example to change its write deadline.
+func (rw *responseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
+
 // Hijack is needed for endpoints like /tunnel and /connect.
 func (rw *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	hijacker, ok := rw.ResponseWriter.(http.Hijacker)
