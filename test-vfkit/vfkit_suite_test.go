@@ -24,6 +24,7 @@ func TestSuite(t *testing.T) {
 // per-run directory, which is removed at the end of the suite, so that
 // files left behind by an aborted run do not make the next test run fail.
 const (
+	servicesSock       = "gvproxy-vfkit-services.sock"
 	vfkitSock          = "vfkit.sock"
 	ignitionSock       = "ignition.sock"
 	efiStore           = "efi-variable-store"
@@ -51,6 +52,7 @@ var helper = e2e_utils.NewSuiteHelper(e2e_utils.SuiteConfig{
 	FormatType:   "raw.gz",
 	ConfigureGvproxy: func(cmd *types.GvproxyCommand, runDir string) {
 		cmd.AddVfkitSocket("unixgram://" + filepath.Join(runDir, vfkitSock))
+		cmd.AddServiceEndpoint("unix://" + filepath.Join(runDir, servicesSock))
 	},
 	ModifyGvproxyCmd: func(cmd *exec.Cmd) *exec.Cmd {
 		if !*debugEnabled {
@@ -77,7 +79,7 @@ var helper = e2e_utils.NewSuiteHelper(e2e_utils.SuiteConfig{
 		// check if ssh port is free
 		gomega.Expect(e2e_utils.IsPortAvailable(sshPort)).Should(gomega.BeTrue())
 	},
-	ExtraGvproxySockets: []string{vfkitSock},
+	ExtraGvproxySockets: []string{vfkitSock, servicesSock},
 })
 
 func init() {

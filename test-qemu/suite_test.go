@@ -41,6 +41,7 @@ var (
 	tmpDir          string
 	runDir          string
 	sock            string
+	servicesSock    string
 	binDir          string
 	host            *exec.Cmd
 	client          *exec.Cmd
@@ -62,6 +63,7 @@ func init() {
 func gvproxyCmd() *exec.Cmd {
 	cmd := types.NewGvproxyCommand()
 	cmd.AddEndpoint(fmt.Sprintf("unix://%s", sock))
+	cmd.AddServiceEndpoint(fmt.Sprintf("unix://%s", servicesSock))
 	cmd.AddQemuSocket("tcp://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(qemuPort)))
 	cmd.AddForwardSock(forwardSock)
 	cmd.AddForwardDest(podmanSock)
@@ -95,6 +97,7 @@ var _ = ginkgo.BeforeSuite(func() {
 	// by an aborted run do not make the next test run fail.
 	runDir = ginkgo.GinkgoT().TempDir()
 	sock = filepath.Join(runDir, "gvproxy-api.sock")
+	servicesSock = filepath.Join(runDir, "gvproxy-services.sock")
 	forwardSock = filepath.Join(runDir, "podman-remote.sock")
 	forwardRootSock = filepath.Join(runDir, "podman-root-remote.sock")
 
@@ -102,7 +105,7 @@ var _ = ginkgo.BeforeSuite(func() {
 	host.Stderr = os.Stderr
 	host.Stdout = os.Stdout
 	gomega.Expect(host.Start()).Should(gomega.Succeed())
-	err = e2e_utils.WaitGvproxy(host, sock)
+	err = e2e_utils.WaitGvproxy(host, sock, servicesSock)
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 
 	qemuCmd := newQemuCmd()
