@@ -16,7 +16,8 @@ type BasicTestProps struct {
 	SSHExec func(cmd ...string) ([]byte, error)
 	// Sock returns the path of the gvproxy API socket. It is a function as
 	// the path is only known once BeforeSuite has run.
-	Sock func() string
+	Sock             func() string
+	GvproxyAPIClient func() *gvproxyclient.Client
 }
 
 func BasicConnectivityTests(props BasicTestProps) {
