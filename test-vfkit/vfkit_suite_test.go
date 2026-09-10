@@ -4,23 +4,15 @@ package e2evfkit
 
 import (
 	"flag"
-	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	e2e_utils "github.com/containers/gvisor-tap-vsock/test-utils"
-	vfkit "github.com/crc-org/vfkit/pkg/config"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
-	log "github.com/sirupsen/logrus"
-
-	"golang.org/x/mod/semver"
 )
 
 func TestSuite(t *testing.T) {
@@ -29,204 +21,72 @@ func TestSuite(t *testing.T) {
 }
 
 const (
-	sshPort      = 2223
+	// socket and EFI variable store file names, created in the suite run directory
+	sockName           = "gvproxy-api-vfkit.sock"
+	vfkitSockName      = "vfkit.sock"
+	ignitionSockName   = "ignition.sock"
+	efiStoreName       = "efi-variable-store"
+	sshPort            = 2223
+	vfkitVersionNeeded = "v0.6.0"
+
 	ignitionUser = "test"
 	// #nosec "test" (for manual usage)
 	ignitionPasswordHash = "$y$j9T$TqJWt3/mKJbH0sYi6B/LD1$QjVRuUgntjTHjAdAkqhkr4F73m.Be4jBXdAaKw98sPC" // notsecret
-	vfkitVersionNeeded   = 0.6
 )
 
 var (
-	tmpDir         string
-	sock           string
-	vfkitSock      string
-	ignitionSock   string
-	efiStore       string
-	binDir         string
-	host           *exec.Cmd
-	client         *exec.Cmd
-	privateKeyFile string
-	publicKeyFile  string
-	ignFile        string
-	cmdDir         string
+	debugEnabled = flag.Bool("debug", false, "enable debugger")
+	cmdDir       = "../cmd"
 )
 
-var debugEnabled = flag.Bool("debug", false, "enable debugger")
+var helper = e2e_utils.NewSuiteHelper(e2e_utils.SuiteConfig{
+	Sock:         sockName,
+	SSHPort:      sshPort,
+	IgnitionUser: ignitionUser,
+	PasswordHash: ignitionPasswordHash,
+	KeyPrefix:    "id_test_vfkit",
+	IgnPrefix:    "test",
+	ArtifactType: "applehv",
+	FormatType:   "raw.gz",
+	ConfigureGvproxy: func(cmd *types.GvproxyCommand, runDir string) {
+		cmd.AddVfkitSocket("unixgram://" + filepath.Join(runDir, vfkitSockName))
+	},
+	ModifyGvproxyCmd: func(cmd *exec.Cmd) *exec.Cmd {
+		if !*debugEnabled {
+			return cmd
+		}
+		gvproxyArgs := cmd.Args[1:]
+		dlvArgs := []string{"debug", "--headless", "--listen=:2345", "--api-version=2", "--accept-multiclient", filepath.Join(cmdDir, "gvproxy"), "--"}
+		dlvArgs = append(dlvArgs, gvproxyArgs...)
+		return exec.Command("dlv", dlvArgs...) // #nosec G204
+	},
+	SetupVM: func(imagePath, ignFile, runDir string) (*exec.Cmd, error) {
+		return e2e_utils.VfkitCmd(e2e_utils.VfkitVMConfig{
+			DiskImage:    imagePath,
+			EFIStore:     filepath.Join(runDir, efiStoreName),
+			VfkitSock:    filepath.Join(runDir, vfkitSockName),
+			IgnFile:      ignFile,
+			IgnitionSock: filepath.Join(runDir, ignitionSockName),
+		})
+	},
+	PreSetup: func() {
+		// check if vfkit version is greater than v0.5 (ignition support is available starting from v0.6)
+		gomega.Expect(e2e_utils.CheckVfkitVersion(vfkitVersionNeeded)).Should(gomega.Succeed())
+
+		// check if ssh port is free
+		gomega.Expect(e2e_utils.IsPortAvailable(sshPort)).Should(gomega.BeTrue())
+	},
+	ExtraGvproxySockets: []string{vfkitSockName},
+})
 
 func init() {
-	flag.StringVar(&tmpDir, "tmpDir", "../tmp", "temporary working directory")
-	flag.StringVar(&binDir, "bin", "../bin", "directory with compiled binaries")
-	privateKeyFile = filepath.Join(tmpDir, "id_test_vfkit")
-	publicKeyFile = privateKeyFile + ".pub"
-	ignFile = filepath.Join(tmpDir, "test.ign")
-	cmdDir = "../cmd"
-}
-
-func gvproxyCmd() *exec.Cmd {
-	cmd := types.NewGvproxyCommand()
-	cmd.AddEndpoint(fmt.Sprintf("unix://%s", sock))
-	cmd.AddVfkitSocket("unixgram://" + vfkitSock)
-	cmd.SSHPort = sshPort
-
-	return cmd.Cmd(filepath.Join(binDir, "gvproxy"))
-}
-
-func vfkitCmd(diskImage string) (*exec.Cmd, error) {
-	bootloader := vfkit.NewEFIBootloader(efiStore, true)
-	vm := vfkit.NewVirtualMachine(2, 2048, bootloader)
-	disk, err := vfkit.VirtioBlkNew(diskImage)
-	if err != nil {
-		return nil, err
-	}
-	err = vm.AddDevice(disk)
-	if err != nil {
-		return nil, err
-	}
-	net, err := vfkit.VirtioNetNew("5a:94:ef:e4:0c:ee")
-	if err != nil {
-		return nil, err
-	}
-	net.SetUnixSocketPath(vfkitSock)
-	err = vm.AddDevice(net)
-	if err != nil {
-		return nil, err
-	}
-	ignition, err := vfkit.IgnitionNew(ignFile, ignitionSock)
-	if err != nil {
-		return nil, err
-	}
-	vm.Ignition = ignition
-	return vm.Cmd(vfkitExecutable())
+	helper.InitFlags()
 }
 
 var _ = ginkgo.BeforeSuite(func() {
-	// check if vfkit version is greater than v0.5 (ignition support is available starting from v0.6)
-	version, err := vfkitVersion()
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-	gomega.Expect(version >= vfkitVersionNeeded).Should(gomega.BeTrue())
-
-	// check if ssh port is free
-	gomega.Expect(e2e_utils.IsPortAvailable(sshPort)).Should(gomega.BeTrue())
-
-	// Unix sockets and the EFI variable store go to a temporary directory
-	// which is removed at the end of the suite, so that files left behind
-	// by an aborted run do not make the next test run fail.
-	runDir := ginkgo.GinkgoT().TempDir()
-	sock = filepath.Join(runDir, "gvproxy-api-vfkit.sock")
-	vfkitSock = filepath.Join(runDir, "vfkit.sock")
-	ignitionSock = filepath.Join(runDir, "ignition.sock")
-	efiStore = filepath.Join(runDir, "efi-variable-store")
-
-	gomega.Expect(os.MkdirAll(filepath.Join(tmpDir, "disks"), os.ModePerm)).Should(gomega.Succeed())
-
-	downloader, err := e2e_utils.NewFcosDownloader(filepath.Join(tmpDir, "disks"))
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-	fcosImage, err := downloader.DownloadImage("applehv", "raw.gz")
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-
-	publicKey, err := e2e_utils.CreateSSHKeys(publicKeyFile, privateKeyFile)
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-
-	err = e2e_utils.CreateIgnition(ignFile, publicKey, ignitionUser, ignitionPasswordHash)
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-
-	host = gvproxyCmd()
-	if *debugEnabled {
-		gvproxyArgs := host.Args[1:]
-		dlvArgs := []string{"debug", "--headless", "--listen=:2345", "--api-version=2", "--accept-multiclient", filepath.Join(cmdDir, "gvproxy"), "--"}
-		dlvArgs = append(dlvArgs, gvproxyArgs...)
-		host = exec.Command("dlv", dlvArgs...)
-	}
-
-	host.Stderr = os.Stderr
-	host.Stdout = os.Stdout
-	gomega.Expect(host.Start()).Should(gomega.Succeed())
-	err = e2e_utils.WaitGvproxy(host, sock, vfkitSock)
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-
-	client, err = vfkitCmd(fcosImage)
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-	client.Stderr = os.Stderr
-	client.Stdout = os.Stdout
-	gomega.Expect(client.Start()).Should(gomega.Succeed())
-	err = e2e_utils.WaitSSH(client, sshExec)
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+	helper.SetupSuite()
 })
 
-func vfkitVersion() (float64, error) {
-	executable := vfkitExecutable()
-	if executable == "" {
-		return 0, fmt.Errorf("vfkit executable not found")
-	}
-	out, err := exec.Command(executable, "-v").Output()
-	if err != nil {
-		return 0, err
-	}
-	version := strings.TrimPrefix(string(out), "vfkit version:")
-	majorMinor := strings.TrimPrefix(semver.MajorMinor(strings.TrimSpace(version)), "v")
-	versionF, err := strconv.ParseFloat(majorMinor, 64)
-	if err != nil {
-		return 0, err
-	}
-	return versionF, nil
-}
-
-func vfkitExecutable() string {
-	vfkitBinaries := []string{"vfkit"}
-	for _, binary := range vfkitBinaries {
-		path, err := exec.LookPath(binary)
-		if err == nil && path != "" {
-			return path
-		}
-	}
-
-	return ""
-}
-
-func sshExec(cmd ...string) ([]byte, error) {
-	return sshCommand(cmd...).Output()
-}
-
-func sshCommand(cmd ...string) *exec.Cmd {
-	sshCmd := exec.Command("ssh",
-		"-o", "UserKnownHostsFile=/dev/null",
-		"-o", "StrictHostKeyChecking=no",
-		"-o", "IdentitiesOnly=yes",
-		"-i", privateKeyFile,
-		"-p", strconv.Itoa(sshPort),
-		fmt.Sprintf("%s@127.0.0.1", ignitionUser), "--", strings.Join(cmd, " ")) // #nosec G204
-	return sshCmd
-}
-
-func scp(src, dst string) error {
-	sshCmd := exec.Command("/usr/bin/scp",
-		"-o", "UserKnownHostsFile=/dev/null",
-		"-o", "StrictHostKeyChecking=no",
-		"-o", "IdentitiesOnly=yes",
-		"-i", privateKeyFile,
-		"-P", strconv.Itoa(sshPort),
-		src, dst) // #nosec G204
-	sshCmd.Stderr = os.Stderr
-	sshCmd.Stdout = os.Stdout
-	return sshCmd.Run()
-}
-func scpToVM(src, dst string) error {
-	return scp(src, fmt.Sprintf("%s@127.0.0.1:%s", ignitionUser, dst))
-}
-
-func scpFromVM(src, dst string) error {
-	return scp(fmt.Sprintf("%s@127.0.0.1:%s", ignitionUser, src), dst)
-}
-
 var _ = ginkgo.AfterSuite(func() {
-	if host != nil {
-		if err := host.Process.Kill(); err != nil {
-			log.Error(err)
-		}
-	}
-	if client != nil {
-		if err := client.Process.Kill(); err != nil {
-			log.Error(err)
-		}
-	}
+	helper.TeardownSuite()
 })
