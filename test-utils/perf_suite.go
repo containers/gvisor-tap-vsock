@@ -1,16 +1,22 @@
 package e2eutils
 
 import (
+	"context"
 	"flag"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	gvproxyclient "github.com/containers/gvisor-tap-vsock/pkg/client"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+	e2e "github.com/containers/gvisor-tap-vsock/test"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -27,6 +33,8 @@ type SuiteConfig struct {
 	IgnPrefix    string
 	ArtifactType string
 	FormatType   string
+
+	DeployTestCompanion bool
 
 	// ConfigureGvproxy and SetupVM are given the suite run directory,
 	// in which unix sockets and other per-run files should be created.
@@ -134,6 +142,15 @@ func (h *SuiteHelper) SetupSuite() {
 	gomega.Expect(h.Client.Start()).Should(gomega.Succeed())
 	err = WaitSSH(h.Client, h.SSHExec)
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+
+	if h.Cfg.DeployTestCompanion {
+		err = h.SCPToVM(filepath.Join(h.BinDir, "test-companion"), "/tmp/test-companion")
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+
+		cmd := h.SSHCommand("sudo /tmp/test-companion")
+		gomega.Expect(cmd.Start()).ShouldNot(gomega.HaveOccurred())
+		time.Sleep(5 * time.Second)
+	}
 }
 
 func (h *SuiteHelper) TeardownSuite() {
@@ -197,4 +214,21 @@ func (h *SuiteHelper) SCPToVM(src, dst string) error {
 
 func (h *SuiteHelper) SCPFromVM(src, dst string) error {
 	return h.scp(fmt.Sprintf("%s@127.0.0.1:%s", h.Cfg.IgnitionUser, src), dst)
+}
+
+func (h *SuiteHelper) NewGvproxyAPIClient() *gvproxyclient.Client {
+	return gvproxyclient.New(&http.Client{
+		Transport: &http.Transport{
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				return net.Dial("unix", h.Sock())
+			},
+		},
+	}, "http://base")
+}
+
+func (h *SuiteHelper) ReportAfterSuite() bool {
+	ginkgo.ReportAfterSuite("performance summary", func(report ginkgo.Report) {
+		e2e.PrintPerformanceSummary(report)
+	})
+	return true
 }
