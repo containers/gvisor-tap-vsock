@@ -1,3 +1,111 @@
+### Running tests
+
+#### Functional tests
+
+Run the functional test suite for your platform:
+```shell
+# macOS (vfkit)
+make test-mac
+
+# QEMU (Linux or macOS)
+make test-qemu
+```
+
+#### Performance tests
+
+Performance tests measure network throughput, latency, and API overhead of the
+gvisor-tap-vsock stack. They spin up a full VM (Fedora CoreOS), deploy the
+`test-companion` binary inside it, and run benchmarks between host and guest.
+
+##### Prerequisites
+
+- `iperf3` 3.11 or newer installed on the host (`dnf install iperf3`):
+  older versions do not report the received UDP rate, so the UDP port forwarding
+  tests fail with them. This includes the `iperf3-darwin` shipped with macOS.
+- A working hypervisor: QEMU on Linux (or macOS with `qemu-system-*`)
+- The project binaries built: `make gvproxy test-companion`
+
+##### Running
+
+```shell
+# QEMU backend (~30 min)
+make test-perf-qemu
+```
+
+You can also run individual test suites with Ginkgo's focus flag:
+```shell
+# Run only latency tests
+go test -timeout 30m -v ./test-performance-qemu -ginkgo.focus "latency"
+```
+
+##### What is measured
+
+| Test suite                | Metrics reported                       | Unit      |
+|---------------------------|----------------------------------------|-----------|
+| iperf3 throughput         | TCP/UDP send and receive (both directions) | Mbps      |
+| iperf3 via port forwarding| TCP/UDP through gvproxy port forwarding| Mbps      |
+| iperf3 parallel streams   | TCP with 1, 4, 8 concurrent streams   | Mbps      |
+| iperf3 UDP payload sizes  | UDP with 128, 512, 1460, 9216 byte payloads | Mbps  |
+| latency                   | ICMP ping to gateway and external host (min/avg/max/mdev) | ms |
+| DNS resolution            | Internal and external DNS lookup time (avg/P95/max) | ms |
+| port forwarding ops       | Expose/Unexpose API latency (avg/P95)  | us        |
+| HTTP request rate         | Requests per second and average latency through port forwarding | req/s, ms |
+
+##### Interpreting results
+
+After all tests complete, a summary table is printed:
+```
+========================================================================
+  PERFORMANCE TEST RESULTS
+========================================================================
+
+  iperf3 throughput > should measure TCP throughput from VM to host   [PASS]
+  ---------------------------------------------------------------
+    tcp_vm_to_host_sent        2145.32 Mbps
+    tcp_vm_to_host_received    2131.87 Mbps
+
+  latency > should measure ICMP latency to gateway                   [PASS]
+  ------------------------------------------------
+    ping_gateway_min_ms        0.234
+    ping_gateway_avg_ms        0.512
+    ping_gateway_max_ms        1.103
+    ping_gateway_mdev_ms       0.187
+
+========================================================================
+  Total: 18 passed, 0 failed, 0 skipped
+========================================================================
+```
+
+Key things to look for:
+
+- **Throughput** (iperf3 tests): higher is better. Direct VM-to-host TCP should
+  typically reach 1.5-3+ Gbps depending on your hardware. Port-forwarded
+  throughput will be lower due to the extra hop through gvproxy.
+- **Latency** (ping/DNS tests): lower is better. Gateway ping avg should be
+  sub-millisecond. External ping includes real network latency beyond the stack.
+- **UDP throughput and loss**: UDP tests offer a fixed load of 1 Gbit/s, so
+  `*_sent` stays close to 1000 Mbps; `*_received` is what actually got through.
+  Loss shows how far the path is from sustaining that rate. Compare it between
+  runs rather than expecting 0%: a rising loss percentage may indicate buffer
+  pressure or packet drops in the network stack.
+- **No data sent or received**: an iperf3 test fails instead of reporting
+  0 Mbps, as it then says nothing about performance.
+- **Port forwarding ops**: expose/unexpose are API calls to gvproxy. Average
+  latency well under a millisecond is typical.
+- **HTTP request rate**: measures end-to-end overhead of port forwarding for
+  small HTTP requests, sent one after the other over a reused connection.
+  Higher req/s means lower per-request overhead.
+
+The port forwarding operations and HTTP request rate tests warm up before
+measuring (500 expose/unexpose cycles, then 1000 measured; 1s of requests, then
+3s measured): after being idle, these paths are up to twice as slow for the
+first few hundred operations, which would otherwise make their results depend
+on which tests ran before them.
+
+Compare results across runs on the same hardware to detect performance
+regressions. Absolute numbers vary significantly by machine, hypervisor, and
+host load.
+
 ### Debugging test
 
 #### MacOS
