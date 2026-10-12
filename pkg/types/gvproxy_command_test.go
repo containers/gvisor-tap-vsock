@@ -55,3 +55,16 @@ func TestToCmdlineWithConfigFileZeroMTU(t *testing.T) {
 	// MTU 0 leaves the config file's stack.mtu in effect.
 	require.Equal(t, []string{"-config", "/tmp/gvproxy.yaml"}, command.ToCmdline())
 }
+
+func TestGvproxyCommandEnableIPv6(t *testing.T) {
+	t.Run("omits -enable-ipv6 by default", func(t *testing.T) {
+		cmd := NewGvproxyCommand()
+		require.NotContains(t, cmd.ToCmdline(), "-enable-ipv6")
+	})
+
+	t.Run("emits -enable-ipv6 when enabled", func(t *testing.T) {
+		cmd := NewGvproxyCommand()
+		cmd.EnableIPv6 = true
+		require.Contains(t, cmd.ToCmdline(), "-enable-ipv6")
+	})
+}

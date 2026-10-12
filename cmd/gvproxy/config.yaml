@@ -10,6 +10,13 @@ stack:
     deviceIP: 192.168.127.2
     hostIP: 192.168.127.254
     gatewayMacAddress: 5a:94:ef:e4:0c:dd
+    # IPv6 is opt-in and disabled by default. Uncomment to enable it and
+    # optionally override the gateway address and subnet (defaults shown).
+    # Also uncomment the IPv6 gateway records in the dns zones below, so
+    # that AAAA queries for the gateway names are answered.
+    # enableIPv6: true
+    # gatewayIPv6: fd00::1
+    # subnetIPv6: fd00::/64
     dns:
         - name: containers.internal.
           records:
@@ -17,12 +24,16 @@ stack:
               ip: 192.168.127.1
             - name: host
               ip: 192.168.127.254
+            # - name: gateway
+            #   ip: fd00::1
         - name: docker.internal.
           records:
             - name: gateway
               ip: 192.168.127.1
             - name: host
               ip: 192.168.127.254
+            # - name: gateway
+            #   ip: fd00::1
     forwards:
         127.0.0.1:2222: 192.168.127.2:22
     nat:

@@ -1,6 +1,7 @@
 package virtualnetwork
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -14,9 +15,11 @@ import (
 	"github.com/containers/gvisor-tap-vsock/pkg/tap"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
@@ -31,6 +34,10 @@ type VirtualNetwork struct {
 	dnsServer      *dns.Server
 	dhcpServer     *dhcp.Server
 	apiToken       string // Bearer token for API authentication
+
+	// stopRouterAdvertisements stops the periodic IPv6 Router
+	// Advertisements. Nil when IPv6 is disabled.
+	stopRouterAdvertisements context.CancelFunc
 }
 
 func (n *VirtualNetwork) SetNotificationSender(notificationSender *notification.NotificationSender) {
@@ -61,7 +68,22 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
 	if mtu < 0 || mtu > math.MaxInt32 {
 		return nil, errors.New("mtu is out of range")
 	}
-	tapEndpoint, err := tap.NewLinkEndpoint(configuration.Debug, uint32(mtu), configuration.GatewayMacAddress, configuration.GatewayIP, configuration.GatewayVirtualIPs)
+	if configuration.EnableIPv6 && mtu < header.IPv6MinimumMTU {
+		// RFC 8200 Section 5. The switch would otherwise advertise a router
+		// whose stack cannot send IPv6.
+		return nil, fmt.Errorf("IPv6 needs an MTU of at least %d, got %d", header.IPv6MinimumMTU, mtu)
+	}
+	// IPv6 is opt-in: only advertise the IPv6 gateway/subnet to the link
+	// endpoint (and therefore the switch's Router Advertisement path) when
+	// IPv6 is enabled. Otherwise the switch would answer Router Solicitations
+	// with RAs for a prefix that has no gateway address, DHCPv6, or DNS,
+	// leaving the guest with a broken, unreachable IPv6 stack.
+	gatewayIPv6, subnetIPv6 := "", ""
+	if configuration.EnableIPv6 {
+		gatewayIPv6 = configuration.GatewayIPv6
+		subnetIPv6 = configuration.SubnetIPv6
+	}
+	tapEndpoint, err := tap.NewLinkEndpoint(configuration.Debug, uint32(mtu), configuration.GatewayMacAddress, configuration.GatewayIP, gatewayIPv6, subnetIPv6, configuration.GatewayVirtualIPs)
 	if err != nil {
 		return nil, fmt.Errorf("cannot create tap endpoint: %w", err)
 	}
@@ -92,17 +114,28 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
 		return nil, fmt.Errorf("cannot add network services: %w", err)
 	}
 
+	var stopRouterAdvertisements context.CancelFunc
+	if configuration.EnableIPv6 {
+		var ctx context.Context
+		ctx, stopRouterAdvertisements = context.WithCancel(context.Background())
+		go networkSwitch.AdvertiseRouter(ctx, tap.RouterAdvertisementInterval)
+	}
+
 	return &VirtualNetwork{
-		configuration:  configuration,
-		stack:          stack,
-		networkSwitch:  networkSwitch,
-		portsForwarder: portsForwarder,
-		dnsServer:      dnsServer,
-		dhcpServer:     dhcpServer,
+		configuration:            configuration,
+		stack:                    stack,
+		networkSwitch:            networkSwitch,
+		portsForwarder:           portsForwarder,
+		dnsServer:                dnsServer,
+		dhcpServer:               dhcpServer,
+		stopRouterAdvertisements: stopRouterAdvertisements,
 	}, nil
 }
 
 func (n *VirtualNetwork) Close() error {
+	if n.stopRouterAdvertisements != nil {
+		n.stopRouterAdvertisements()
+	}
 	return n.portsForwarder.Close()
 }
 
@@ -121,17 +154,27 @@ func (n *VirtualNetwork) BytesReceived() uint64 {
 }
 
 func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint) (*stack.Stack, error) {
+	networkProtocols := []stack.NetworkProtocolFactory{
+		ipv4.NewProtocol,
+		arp.NewProtocol,
+	}
+	transportProtocols := []stack.TransportProtocolFactory{
+		tcp.NewProtocol,
+		udp.NewProtocol,
+		icmp.NewProtocol4,
+	}
+	// Only register IPv6 when it is enabled. The NIC is promiscuous, so with
+	// the protocol registered gvisor would accept IPv6 packets for any
+	// destination and hand them to the TCP/UDP forwarders even without an
+	// IPv6 address or route.
+	if configuration.EnableIPv6 {
+		networkProtocols = append(networkProtocols, ipv6.NewProtocol)
+		transportProtocols = append(transportProtocols, icmp.NewProtocol6)
+	}
 	s := stack.New(stack.Options{
-		NetworkProtocols: []stack.NetworkProtocolFactory{
-			ipv4.NewProtocol,
-			arp.NewProtocol,
-		},
-		TransportProtocols: []stack.TransportProtocolFactory{
-			tcp.NewProtocol,
-			udp.NewProtocol,
-			icmp.NewProtocol4,
-		},
-		Clock: newClock(),
+		NetworkProtocols:   networkProtocols,
+		TransportProtocols: transportProtocols,
+		Clock:              newClock(),
 	})
 
 	if err := s.CreateNIC(1, endpoint); err != nil {
@@ -143,6 +186,30 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
 		AddressWithPrefix: tcpip.AddrFrom4Slice(net.ParseIP(configuration.GatewayIP).To4()).WithPrefix(),
 	}, stack.AddressProperties{}); err != nil {
 		return nil, errors.New(err.String())
+	}
+	if configuration.EnableIPv6 {
+		gatewayIPv6 := net.ParseIP(configuration.GatewayIPv6)
+		if gatewayIPv6 == nil {
+			return nil, fmt.Errorf("cannot parse gateway IPv6 address: %q", configuration.GatewayIPv6)
+		}
+
+		// Derive the prefix length from the configured IPv6 subnet so the
+		// stack's on-link prefix matches the advertised/route prefix. Fall
+		// back to /64 when the subnet is unset or unparseable.
+		prefixLenIPv6 := 64
+		if _, ipnet, err := net.ParseCIDR(configuration.SubnetIPv6); err == nil {
+			prefixLenIPv6, _ = ipnet.Mask.Size()
+		}
+
+		if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
+			Protocol: ipv6.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{
+				Address:   tcpip.AddrFrom16Slice(gatewayIPv6.To16()),
+				PrefixLen: prefixLenIPv6,
+			},
+		}, stack.AddressProperties{}); err != nil {
+			return nil, errors.New(err.String())
+		}
 	}
 
 	s.SetSpoofing(1, true)
@@ -157,13 +224,32 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
 	if err != nil {
 		return nil, fmt.Errorf("cannot parse subnet: %w", err)
 	}
-	s.SetRouteTable([]tcpip.Route{
+
+	routes := []tcpip.Route{
 		{
 			Destination: subnet,
 			Gateway:     tcpip.Address{},
 			NIC:         1,
 		},
-	})
+	}
+
+	if configuration.EnableIPv6 {
+		_, parsedSubnetIPv6, err := net.ParseCIDR(configuration.SubnetIPv6)
+		if err != nil {
+			return nil, fmt.Errorf("cannot parse IPv6 cidr: %w", err)
+		}
+		subnetIPv6, err := tcpip.NewSubnet(tcpip.AddrFromSlice(parsedSubnetIPv6.IP), tcpip.MaskFromBytes(parsedSubnetIPv6.Mask))
+		if err != nil {
+			return nil, fmt.Errorf("cannot parse IPv6 subnet: %w", err)
+		}
+		routes = append(routes, tcpip.Route{
+			Destination: subnetIPv6,
+			Gateway:     tcpip.Address{},
+			NIC:         1,
+		})
+	}
+
+	s.SetRouteTable(routes)
 
 	return s, nil
 }

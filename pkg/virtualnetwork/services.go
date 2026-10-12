@@ -15,6 +15,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
@@ -32,6 +33,10 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 	icmpForwarder := forwarder.ICMP(s, translation, &natLock)
 	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, icmpForwarder.HandlePacket)
+	if configuration.EnableIPv6 {
+		gatewayIPv6 := tcpip.AddrFrom16Slice(net.ParseIP(configuration.GatewayIPv6).To16())
+		s.SetTransportProtocolHandler(icmp.ProtocolNumber6, forwarder.ICMPv6(gatewayIPv6))
+	}
 
 	portsForwarder, err := createPortsForwarder(configuration, s)
 	if err != nil {
@@ -93,6 +98,49 @@ func createDNSServer(configuration *types.Configuration, s *stack.Stack) (*dns.S
 			log.Error(err)
 		}
 	}()
+
+	if configuration.EnableIPv6 && configuration.GatewayIPv6 != "" {
+		gatewayIPv6 := net.ParseIP(configuration.GatewayIPv6)
+		if gatewayIPv6 != nil {
+			// The IPv6 listeners share the zones of the IPv4 server, so
+			// zones added through the services API are served on both
+			// families.
+			udpConn6, err := gonet.DialUDP(s, &tcpip.FullAddress{
+				NIC:  1,
+				Addr: tcpip.AddrFrom16Slice(gatewayIPv6.To16()),
+				Port: uint16(53),
+			}, nil, ipv6.ProtocolNumber)
+			if err != nil {
+				log.Warnf("dns: failed to bind IPv6 UDP on %s: %v", gatewayIPv6, err)
+			} else {
+				server6 := server.WithConns(udpConn6, nil)
+				go func() {
+					if err := server6.Serve(); err != nil {
+						log.Error(err)
+					}
+				}()
+				log.Infof("dns: listening on [%s]:53 (IPv6 UDP)", gatewayIPv6)
+			}
+
+			tcpLn6, err := gonet.ListenTCP(s, tcpip.FullAddress{
+				NIC:  1,
+				Addr: tcpip.AddrFrom16Slice(gatewayIPv6.To16()),
+				Port: uint16(53),
+			}, ipv6.ProtocolNumber)
+			if err != nil {
+				log.Warnf("dns: failed to bind IPv6 TCP on %s: %v", gatewayIPv6, err)
+			} else {
+				server6tcp := server.WithConns(nil, tcpLn6)
+				go func() {
+					if err := server6tcp.ServeTCP(); err != nil {
+						log.Error(err)
+					}
+				}()
+				log.Infof("dns: listening on [%s]:53 (IPv6 TCP)", gatewayIPv6)
+			}
+		}
+	}
+
 	return server, nil
 }
 

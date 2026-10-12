@@ -359,6 +359,13 @@ func NewWithUpstreamResolver(udpConn net.PacketConn, tcpLn net.Listener, zones [
 	return &Server{udpConn: udpConn, tcpLn: tcpLn, handler: handler}, nil
 }
 
+// WithConns returns a server that answers on udpConn and tcpLn and shares its
+// zones with s, so that zones added or updated through AddZone on either
+// server are served on all the listeners. Either argument can be nil.
+func (s *Server) WithConns(udpConn net.PacketConn, tcpLn net.Listener) *Server {
+	return &Server{udpConn: udpConn, tcpLn: tcpLn, handler: s.handler}
+}
+
 func (s *Server) Serve() error {
 	mux := dns.NewServeMux()
 	mux.HandleFunc(".", s.handler.handleUDP)
