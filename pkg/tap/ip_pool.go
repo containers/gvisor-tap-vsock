@@ -110,3 +110,37 @@ func (p *IPPool) Release(given string) {
 		}
 	}
 }
+
+// ReleaseAddr frees addr if it is currently leased to owner, and reports
+// whether it did. A release for an address held by somebody else, or for an
+// address that is not leased at all, is ignored, so a stale or spoofed
+// release cannot free an address another client still uses.
+func (p *IPPool) ReleaseAddr(addr netip.Addr, owner string) bool {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	if p.leases[addr.Unmap()] != owner {
+		return false
+	}
+	delete(p.leases, addr.Unmap())
+	return true
+}
+
+// declinedPrefix marks addresses a client reported as already in use on the
+// link. Lease owners never start with it, so GetOrAssign never matches a
+// declined entry to a client and the address is not handed out again.
+const declinedPrefix = "declined:"
+
+// Decline takes addr out of the pool if it is currently leased to owner, and
+// reports whether it did. The address stays unavailable for the lifetime of
+// the pool, since the client found that something else on the link uses it.
+func (p *IPPool) Decline(addr netip.Addr, owner string) bool {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	if p.leases[addr.Unmap()] != owner {
+		return false
+	}
+	p.leases[addr.Unmap()] = declinedPrefix + owner
+	return true
+}

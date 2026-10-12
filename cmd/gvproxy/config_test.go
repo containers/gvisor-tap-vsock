@@ -161,6 +161,22 @@ func TestConfigureIPv6(t *testing.T) {
 		require.ErrorContains(t, err, "IPv6 subnet too small")
 	})
 
+	t.Run("subnet without room for a guest after the gateway is rejected", func(t *testing.T) {
+		t.Parallel()
+		cnf := GvproxyConfig{}
+		args := GvproxyArgs{subnet: "192.168.127.0/24", sshPort: 2222, enableIPv6: true, subnetIPv6: "fd00::/127"}
+		_, err := GvproxyConfigure(&cnf, &args, "testing")
+		require.ErrorContains(t, err, "no address left for a guest")
+	})
+
+	t.Run("subnet with one guest address besides the gateway is accepted", func(t *testing.T) {
+		t.Parallel()
+		cnf := GvproxyConfig{}
+		args := GvproxyArgs{subnet: "192.168.127.0/24", sshPort: 2222, enableIPv6: true, subnetIPv6: "fd00::/127", gatewayIPv6: "fd00::"}
+		_, err := GvproxyConfigure(&cnf, &args, "testing")
+		require.NoError(t, err)
+	})
+
 	t.Run("MTU below the IPv6 minimum is rejected", func(t *testing.T) {
 		t.Parallel()
 		cnf := GvproxyConfig{}

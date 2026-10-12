@@ -1,12 +1,14 @@
 package virtualnetwork
 
 import (
+	"fmt"
 	"net"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/services/dhcp"
+	"github.com/containers/gvisor-tap-vsock/pkg/services/dhcpv6"
 	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
 	"github.com/containers/gvisor-tap-vsock/pkg/tap"
@@ -169,4 +171,25 @@ func createPortsForwarder(configuration *types.Configuration, s *stack.Stack) (*
 		}
 	}
 	return portsForwarder, nil
+}
+
+// createDHCPv6Server starts the DHCPv6 server, which hands out addresses
+// from the IPv6 subnet. Only called when IPv6 is enabled.
+func createDHCPv6Server(configuration *types.Configuration, s *stack.Stack) (*dhcpv6.Server, error) {
+	ipv6Pool, err := tap.NewIPPool(configuration.SubnetIPv6)
+	if err != nil {
+		return nil, fmt.Errorf("cannot parse IPv6 subnet cidr: %w", err)
+	}
+	if err := ipv6Pool.Reserve(configuration.GatewayIPv6, "gateway"); err != nil {
+		return nil, fmt.Errorf("cannot reserve gateway IPv6 IP: %w", err)
+	}
+
+	server, err := dhcpv6.New(configuration, s, ipv6Pool)
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		log.Error(server.Serve())
+	}()
+	return server, nil
 }

@@ -121,6 +121,12 @@ func (n *VirtualNetwork) handleLeases(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (n *VirtualNetwork) handleDHCPv6Leases(w http.ResponseWriter, r *http.Request) {
+	if err := json.NewEncoder(w).Encode(n.dhcpv6Server.Leases()); err != nil {
+		apilog.SetError(r, err)
+	}
+}
+
 func (n *VirtualNetwork) handleStats(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(statsAsJSON(n.networkSwitch.Sent, n.networkSwitch.Received, n.stack.Stats())); err != nil {
 		apilog.SetError(r, err)

@@ -203,3 +203,50 @@ func TestIPPoolReserveInvalidIP(t *testing.T) {
 	err = pool.Reserve("not-an-ip", "mac2")
 	assert.Error(t, err)
 }
+
+func TestIPPoolReleaseAddr(t *testing.T) {
+	pool, err := NewIPPool("fd00::/64")
+	require.NoError(t, err)
+
+	ip1, err := pool.GetOrAssign("client1")
+	require.NoError(t, err)
+	ip2, err := pool.GetOrAssign("client2")
+	require.NoError(t, err)
+
+	// Another client cannot release an address it does not hold.
+	assert.False(t, pool.ReleaseAddr(ip1, "client2"))
+	// A stale release for an address that was never leased is ignored.
+	assert.False(t, pool.ReleaseAddr(ip2.Next(), "client2"))
+	assert.Equal(t, map[string]string{ip1.String(): "client1", ip2.String(): "client2"}, pool.Leases())
+
+	assert.True(t, pool.ReleaseAddr(ip1, "client1"))
+	assert.Equal(t, map[string]string{ip2.String(): "client2"}, pool.Leases())
+}
+
+func TestIPPoolDecline(t *testing.T) {
+	pool, err := NewIPPool("fd00::/64")
+	require.NoError(t, err)
+
+	ip1, err := pool.GetOrAssign("client1")
+	require.NoError(t, err)
+
+	// Only the lease holder can decline its address.
+	assert.False(t, pool.Decline(ip1, "client2"))
+	assert.True(t, pool.Decline(ip1, "client1"))
+
+	// The declined address stays out of the pool: neither the declining
+	// client nor anybody else is offered it again.
+	again, err := pool.GetOrAssign("client1")
+	require.NoError(t, err)
+	assert.NotEqual(t, ip1, again)
+	other, err := pool.GetOrAssign("client2")
+	require.NoError(t, err)
+	assert.NotEqual(t, ip1, other)
+
+	// A plain release by DUID does not bring the declined address back.
+	pool.Release("client1")
+	pool.Release("client2")
+	next, err := pool.GetOrAssign("client3")
+	require.NoError(t, err)
+	assert.NotEqual(t, ip1, next)
+}

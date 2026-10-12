@@ -26,6 +26,11 @@ func (n *VirtualNetwork) rawServicesMux() *http.ServeMux {
 	mux.HandleFunc("/services/dhcp/leases", n.handleLeases)
 	mux.HandleFunc("/leases", n.handleLeases)
 
+	// DHCPv6, only when IPv6 is enabled
+	if n.dhcpv6Server != nil {
+		mux.HandleFunc("/services/dhcpv6/leases", n.handleDHCPv6Leases)
+	}
+
 	// Network Information
 	mux.HandleFunc("/stats", n.handleStats)
 	mux.HandleFunc("/cam", n.handleCAM)

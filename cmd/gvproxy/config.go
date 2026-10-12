@@ -311,6 +311,9 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string) 
 		if !subnetIPv6.Contains(gatewayIPv6) {
 			return config, fmt.Errorf("IPv6 gateway address %q is not in IPv6 subnet %q", config.Stack.GatewayIPv6, config.Stack.SubnetIPv6)
 		}
+		if !hasGuestAddress(config.Stack.SubnetIPv6, config.Stack.GatewayIPv6) {
+			return config, fmt.Errorf("IPv6 subnet %q has no address left for a guest after the gateway %q", config.Stack.SubnetIPv6, config.Stack.GatewayIPv6)
+		}
 	} else if args.gatewayIPv6 != "" || args.subnetIPv6 != "" {
 		log.Warnf("ignoring -gatewayIPv6/-subnetIPv6 because IPv6 is not enabled; pass -enable-ipv6 to use them")
 	}
@@ -618,4 +621,30 @@ func validateConfigIPs(config types.Configuration) error {
 	}
 
 	return nil
+}
+
+// hasGuestAddress reports whether the DHCPv6 pool of subnet has an address
+// left for a guest once gateway is reserved. The pool hands out the
+// addresses after the subnet address in order, and the gateway takes at
+// most one of them, so checking the first two is enough.
+func hasGuestAddress(subnet, gateway string) bool {
+	prefix, err := netip.ParsePrefix(subnet)
+	if err != nil {
+		return false
+	}
+	gw, err := netip.ParseAddr(gateway)
+	if err != nil {
+		return false
+	}
+	addr := prefix.Masked().Addr().Next()
+	for range 2 {
+		if !prefix.Contains(addr) {
+			return false
+		}
+		if addr != gw {
+			return true
+		}
+		addr = addr.Next()
+	}
+	return false
 }
