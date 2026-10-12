@@ -10,6 +10,7 @@ import (
 
 	"github.com/containers/gvisor-tap-vsock/pkg/notification"
 	"github.com/containers/gvisor-tap-vsock/pkg/services/dhcp"
+	"github.com/containers/gvisor-tap-vsock/pkg/services/dhcpv6"
 	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
 	"github.com/containers/gvisor-tap-vsock/pkg/tap"
@@ -34,6 +35,9 @@ type VirtualNetwork struct {
 	dnsServer      *dns.Server
 	dhcpServer     *dhcp.Server
 	apiToken       string // Bearer token for API authentication
+
+	// dhcpv6Server serves DHCPv6. Nil when IPv6 is disabled.
+	dhcpv6Server *dhcpv6.Server
 
 	// stopRouterAdvertisements stops the periodic IPv6 Router
 	// Advertisements. Nil when IPv6 is disabled.
@@ -61,6 +65,14 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
 	for ip, mac := range configuration.DHCPStaticLeases {
 		if err := ipPool.Reserve(ip, mac); err != nil {
 			return nil, fmt.Errorf("cannot reserve static lease IP %s: %w", ip, err)
+		}
+	}
+
+	var ipv6Pool *tap.IPPool
+	if configuration.EnableIPv6 {
+		ipv6Pool, err = newIPv6Pool(configuration)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -114,6 +126,14 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
 		return nil, fmt.Errorf("cannot add network services: %w", err)
 	}
 
+	var dhcpv6Server *dhcpv6.Server
+	if configuration.EnableIPv6 {
+		dhcpv6Server, err = createDHCPv6Server(configuration, stack, ipv6Pool)
+		if err != nil {
+			return nil, fmt.Errorf("cannot add DHCPv6 service: %w", err)
+		}
+	}
+
 	var stopRouterAdvertisements context.CancelFunc
 	if configuration.EnableIPv6 {
 		var ctx context.Context
@@ -128,6 +148,7 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
 		portsForwarder:           portsForwarder,
 		dnsServer:                dnsServer,
 		dhcpServer:               dhcpServer,
+		dhcpv6Server:             dhcpv6Server,
 		stopRouterAdvertisements: stopRouterAdvertisements,
 	}, nil
 }

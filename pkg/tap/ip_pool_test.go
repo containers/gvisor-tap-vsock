@@ -1,7 +1,9 @@
 package tap
 
 import (
+	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -202,4 +204,105 @@ func TestIPPoolReserveInvalidIP(t *testing.T) {
 
 	err = pool.Reserve("not-an-ip", "mac2")
 	assert.Error(t, err)
+}
+
+func TestIPPoolReleaseAddr(t *testing.T) {
+	pool, err := NewIPPool("fd00::/64")
+	require.NoError(t, err)
+
+	ip1, err := pool.GetOrAssign("client1")
+	require.NoError(t, err)
+	ip2, err := pool.GetOrAssign("client2")
+	require.NoError(t, err)
+
+	// Another client cannot release an address it does not hold.
+	assert.False(t, pool.ReleaseAddr(ip1, "client2"))
+	// A stale release for an address that was never leased is ignored.
+	assert.False(t, pool.ReleaseAddr(ip2.Next(), "client2"))
+	assert.Equal(t, map[string]string{ip1.String(): "client1", ip2.String(): "client2"}, pool.Leases())
+
+	assert.True(t, pool.ReleaseAddr(ip1, "client1"))
+	assert.Equal(t, map[string]string{ip2.String(): "client2"}, pool.Leases())
+}
+
+func TestIPPoolDecline(t *testing.T) {
+	pool, err := NewIPPool("fd00::/64")
+	require.NoError(t, err)
+
+	ip1, err := pool.GetOrAssign("client1")
+	require.NoError(t, err)
+
+	// Only the lease holder can decline its address.
+	assert.False(t, pool.Decline(ip1, "client2"))
+	assert.True(t, pool.Decline(ip1, "client1"))
+
+	// The declined address stays out of the pool: neither the declining
+	// client nor anybody else is offered it again.
+	again, err := pool.GetOrAssign("client1")
+	require.NoError(t, err)
+	assert.NotEqual(t, ip1, again)
+	other, err := pool.GetOrAssign("client2")
+	require.NoError(t, err)
+	assert.NotEqual(t, ip1, other)
+
+	// A plain release by DUID does not bring the declined address back.
+	pool.Release("client1")
+	pool.Release("client2")
+	next, err := pool.GetOrAssign("client3")
+	require.NoError(t, err)
+	assert.NotEqual(t, ip1, next)
+}
+
+func TestIPPoolDeclineQuarantineEnds(t *testing.T) {
+	pool, err := NewIPPool("fd00::/126")
+	require.NoError(t, err)
+	now := time.Now()
+	pool.now = func() time.Time { return now }
+
+	ip1, err := pool.GetOrAssign("client1")
+	require.NoError(t, err)
+	require.True(t, pool.Decline(ip1, "client1"))
+
+	now = now.Add(declineQuarantine - time.Second)
+	again, err := pool.GetOrAssign("client2")
+	require.NoError(t, err)
+	assert.NotEqual(t, ip1, again, "still quarantined")
+	assert.Contains(t, pool.Leases(), ip1.String())
+
+	now = now.Add(time.Second)
+	assert.NotContains(t, pool.Leases(), ip1.String(), "quarantine is over")
+	reused, err := pool.GetOrAssign("client3")
+	require.NoError(t, err)
+	assert.Equal(t, ip1, reused, "the address is handed out again")
+}
+
+func TestIPPoolOffer(t *testing.T) {
+	// fd00::/126 has fd00::1, fd00::2 and fd00::3 to hand out.
+	pool, err := NewIPPool("fd00::/126")
+	require.NoError(t, err)
+	require.NoError(t, pool.Reserve("fd00::1", "gateway"))
+
+	offered, err := pool.Offer("client1", nil)
+	require.NoError(t, err)
+	assert.Equal(t, netip.MustParseAddr("fd00::2"), offered)
+	assert.Equal(t, map[string]string{"fd00::1": "gateway"}, pool.Leases(), "an offer assigns nothing")
+
+	skipped, err := pool.Offer("client1", func(addr netip.Addr) bool { return addr == offered })
+	require.NoError(t, err)
+	assert.Equal(t, netip.MustParseAddr("fd00::3"), skipped)
+
+	_, err = pool.Offer("client1", func(netip.Addr) bool { return true })
+	require.Error(t, err, "nothing left once every free address is skipped")
+
+	// A client with a lease is offered that lease.
+	leased, err := pool.GetOrAssign("client2")
+	require.NoError(t, err)
+	again, err := pool.Offer("client2", func(addr netip.Addr) bool { return addr == leased })
+	require.NoError(t, err)
+	assert.Equal(t, leased, again)
+
+	assert.True(t, pool.HasFree())
+	_, err = pool.GetOrAssign("client3")
+	require.NoError(t, err)
+	assert.False(t, pool.HasFree())
 }
