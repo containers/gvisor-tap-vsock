@@ -70,39 +70,62 @@ func (h *dnsHandler) addLocalAnswers(m *dns.Msg, q dns.Question) bool {
 		lowerSuffix := strings.ToLower(zoneSuffix)
 		if strings.HasSuffix(lowerName, lowerSuffix) {
 			withoutZone := strings.TrimSuffix(lowerName, lowerSuffix)
-			var matchedIP net.IP
+			// Collect the addresses of every record for this name: it may
+			// have one per address family, in any order. A record matching
+			// by regexp may have no address, leaving the answer to the
+			// zone's DefaultIP.
+			var matchedIPs []net.IP
 			for _, record := range zone.Records {
+				if record.IP == nil {
+					continue
+				}
 				if (record.Name != "" && strings.EqualFold(record.Name, withoutZone)) ||
 					(record.Regexp != nil && record.Regexp.MatchString(withoutZone)) {
-					matchedIP = record.IP
-					break
+					matchedIPs = append(matchedIPs, record.IP)
 				}
 			}
-			if matchedIP == nil && !zone.DefaultIP.Equal(net.IP("")) {
-				matchedIP = zone.DefaultIP
+			if len(matchedIPs) == 0 && !zone.DefaultIP.Equal(net.IP("")) {
+				matchedIPs = []net.IP{zone.DefaultIP}
 			}
 
-			if matchedIP == nil {
+			if len(matchedIPs) == 0 {
 				// No record and no DefaultIP catch-all: the name truly
 				// does not exist in this zone.
 				m.Rcode = dns.RcodeNameError
 				return true
 			}
-			if q.Qtype != dns.TypeA {
-				// Name exists in this zone, but the zone only ever
-				// serves A records. Answer NOERROR/NODATA locally
-				// instead of forwarding to the real upstream resolver.
-				return true
+
+			// The name exists in this zone. Answer with the first record
+			// that matches the query's address family; when there is none,
+			// or for any other query type, return NOERROR with no records
+			// (NODATA) rather than forwarding upstream or claiming the
+			// name is missing.
+			for _, matchedIP := range matchedIPs {
+				if q.Qtype == dns.TypeA && matchedIP.To4() != nil {
+					m.Answer = append(m.Answer, &dns.A{
+						Hdr: dns.RR_Header{
+							Name:   q.Name,
+							Rrtype: dns.TypeA,
+							Class:  dns.ClassINET,
+							Ttl:    0,
+						},
+						A: matchedIP.To4(),
+					})
+					break
+				}
+				if q.Qtype == dns.TypeAAAA && matchedIP.To4() == nil {
+					m.Answer = append(m.Answer, &dns.AAAA{
+						Hdr: dns.RR_Header{
+							Name:   q.Name,
+							Rrtype: dns.TypeAAAA,
+							Class:  dns.ClassINET,
+							Ttl:    0,
+						},
+						AAAA: matchedIP.To16(),
+					})
+					break
+				}
 			}
-			m.Answer = append(m.Answer, &dns.A{
-				Hdr: dns.RR_Header{
-					Name:   q.Name,
-					Rrtype: dns.TypeA,
-					Class:  dns.ClassINET,
-					Ttl:    0,
-				},
-				A: matchedIP,
-			})
 			return true
 		}
 	}
@@ -367,6 +390,9 @@ func (s *Server) WithConns(udpConn net.PacketConn, tcpLn net.Listener) *Server {
 }
 
 func (s *Server) Serve() error {
+	if s.udpConn == nil {
+		return nil
+	}
 	mux := dns.NewServeMux()
 	mux.HandleFunc(".", s.handler.handleUDP)
 	srv := &dns.Server{
@@ -377,6 +403,9 @@ func (s *Server) Serve() error {
 }
 
 func (s *Server) ServeTCP() error {
+	if s.tcpLn == nil {
+		return nil
+	}
 	mux := dns.NewServeMux()
 	mux.HandleFunc(".", s.handler.handleTCP)
 	tcpSrv := &dns.Server{
