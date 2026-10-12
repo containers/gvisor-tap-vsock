@@ -12,7 +12,7 @@ import (
 )
 
 func TestStackUsesClock(t *testing.T) {
-	endpoint, err := tap.NewLinkEndpoint(false, 1500, "5a:94:ef:e4:0c:dd", "192.168.127.1", nil)
+	endpoint, err := tap.NewLinkEndpoint(false, 1500, "5a:94:ef:e4:0c:dd", "192.168.127.1", "", "", nil)
 	require.NoError(t, err)
 	s, err := createStack(&types.Configuration{
 		Subnet:    "192.168.127.0/24",

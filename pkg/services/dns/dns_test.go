@@ -893,3 +893,21 @@ func startDNSServer(upstream upstreamResolver) (string, func(), error) {
 		tcpLn.Close()
 	}, nil
 }
+
+func TestWithConnsSharesZones(t *testing.T) {
+	server, err := New(nil, nil, []types.Zone{})
+	require.NoError(t, err)
+	other := server.WithConns(nil, nil)
+
+	// A zone added through the management API of the first server must be
+	// visible to queries served by the other one.
+	require.NoError(t, server.addZone(types.Zone{
+		Name:    "added.",
+		Records: []types.Record{{Name: "host", IP: net.ParseIP("192.168.127.5")}},
+	}))
+
+	m := new(dns.Msg)
+	q := dns.Question{Name: "host.added.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	require.True(t, other.handler.addLocalAnswers(m, q))
+	require.Len(t, m.Answer, 1)
+}
