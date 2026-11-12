@@ -93,3 +93,27 @@ func TestHTTP_EventsStreamGivesUpOnClientThatStopsReading(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// A writer that cannot set write deadlines could block a stream write
+// forever, so the stream is refused rather than opened unbounded.
+func TestHTTP_EventsStreamRefusesWriterWithoutDeadlines(t *testing.T) {
+	obs := NewFilterObserver(100)
+	// httptest.ResponseRecorder flushes but has no write deadlines.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/events", nil)
+
+	done := make(chan struct{})
+	go func() {
+		obs.Mux().ServeHTTP(rec, req)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the stream opened on a writer without write deadlines")
+	}
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	obs.subscribersMu.RLock()
+	defer obs.subscribersMu.RUnlock()
+	require.Empty(t, obs.subscribers)
+}

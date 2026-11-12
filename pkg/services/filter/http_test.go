@@ -2,6 +2,7 @@ package filter
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -545,4 +546,171 @@ func TestHTTP_DomainBlocklistDeleteNonexistent(t *testing.T) {
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
 	require.Equal(t, false, result["success"])
 	require.Equal(t, false, result["removed"])
+}
+
+func decodeJSON(t *testing.T, resp *http.Response) map[string]interface{} {
+	t.Helper()
+	var result map[string]interface{}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+	return result
+}
+
+func TestHTTP_DisableAllowlistEnforcement(t *testing.T) {
+	_, srv := newTestServer(t)
+	url := srv.URL + "/allowlist/enforcement"
+
+	resp := doRequest(t, http.MethodPost, srv.URL+"/allowlist", `{"domain":"example.com"}`)
+	resp.Body.Close()
+	require.Equal(t, true, getJSON(t, srv.URL+"/allowlist")["enforced"])
+
+	// Refused while a dynamic entry remains.
+	resp = doRequest(t, http.MethodDelete, url, "")
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusConflict, resp.StatusCode)
+	result := decodeJSON(t, resp)
+	require.Equal(t, false, result["success"])
+	require.Equal(t, true, result["enforced"])
+	require.NotEmpty(t, result["error"])
+
+	// Removing the entry keeps enforcement on until it is disabled explicitly.
+	resp2 := doRequest(t, http.MethodDelete, srv.URL+"/allowlist", `{"domain":"example.com"}`)
+	resp2.Body.Close()
+	require.Equal(t, true, getJSON(t, srv.URL+"/allowlist")["enforced"])
+
+	resp3 := doRequest(t, http.MethodDelete, url, "")
+	defer resp3.Body.Close()
+	require.Equal(t, http.StatusOK, resp3.StatusCode)
+	result = decodeJSON(t, resp3)
+	require.Equal(t, true, result["success"])
+	require.Equal(t, false, result["enforced"])
+	require.Equal(t, false, getJSON(t, srv.URL+"/allowlist")["enforced"])
+}
+
+func TestHTTP_DisableAllowlistEnforcement_ConfigPatterns(t *testing.T) {
+	obs, srv := newTestServer(t)
+	obs.SetConfigAllowlist([]*regexp.Regexp{regexp.MustCompile(`^example\.com$`)})
+
+	resp := doRequest(t, http.MethodDelete, srv.URL+"/allowlist/enforcement", "")
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusConflict, resp.StatusCode)
+	require.Equal(t, true, decodeJSON(t, resp)["enforced"])
+}
+
+func TestHTTP_AllowlistEnforcementMethodNotAllowed(t *testing.T) {
+	_, srv := newTestServer(t)
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut} {
+		resp := doRequest(t, method, srv.URL+"/allowlist/enforcement", "")
+		resp.Body.Close()
+		require.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode, method)
+	}
+}
+
+// Names with an empty label are rejected before anything changes, by all four
+// domain handlers; they used to report success while the observer, which
+// normalizes again, dropped them.
+func TestHTTP_DomainHandlersRejectEmptyLabels(t *testing.T) {
+	obs, srv := newTestServer(t)
+	for _, path := range []string{"/allowlist", "/blocklist"} {
+		for _, method := range []string{http.MethodPost, http.MethodDelete} {
+			for _, domain := range []string{"..", ".", "example.com..", ".example.com", "a..example.com"} {
+				resp := doRequest(t, method, srv.URL+path, fmt.Sprintf(`{"domain":%q}`, domain))
+				resp.Body.Close()
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%s %s %q", method, path, domain)
+			}
+		}
+	}
+	require.Empty(t, obs.GetAllowlistDomains())
+	require.Empty(t, obs.GetDomainBlocklistEntries())
+	require.False(t, obs.AllowlistEnforced())
+}
+
+// The name a handler validates is the one it stores and reports.
+func TestHTTP_AllowlistStoresAndReportsTheCanonicalName(t *testing.T) {
+	obs, srv := newTestServer(t)
+	resp := doRequest(t, http.MethodPost, srv.URL+"/allowlist", `{"domain":" Example.COM. "}`)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var result map[string]interface{}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+	require.Equal(t, "example.com", result["domain"])
+	domains := obs.GetAllowlistDomains()
+	require.Len(t, domains, 1)
+	require.Equal(t, "example.com", domains[0].Domain)
+}
+
+// Whitespace inside a name is rejected; only surrounding whitespace is
+// trimmed, so the name validated is the one the observer stores.
+func TestHTTP_DomainHandlersRejectInnerWhitespace(t *testing.T) {
+	obs, srv := newTestServer(t)
+	obs.AddAllowlistDomain("example.com")
+	for _, path := range []string{"/allowlist", "/blocklist"} {
+		for _, method := range []string{http.MethodPost, http.MethodDelete} {
+			for _, domain := range []string{"example.com .", "example .com", "exa\tmple.com"} {
+				resp := doRequest(t, method, srv.URL+path, fmt.Sprintf(`{"domain":%q}`, domain))
+				resp.Body.Close()
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%s %s %q", method, path, domain)
+			}
+		}
+	}
+	domains := obs.GetAllowlistDomains()
+	require.Len(t, domains, 1, "a malformed DELETE must not remove the valid rule")
+	require.Empty(t, obs.GetDomainBlocklistEntries())
+}
+
+// Domain rules must be host names: a URL, a path, a port, an IP literal or
+// characters outside host-name syntax would install a rule that never
+// matches, and on an empty allowlist turn enforcement on as well.
+func TestHTTP_DomainHandlersRejectNonHostnames(t *testing.T) {
+	obs, srv := newTestServer(t)
+	invalid := []string{
+		"https://example.com",
+		"example.com/path",
+		"example.com:443",
+		"*.example.com",
+		"exa$mple.com",
+		"192.168.1.1",
+		"2001:db8::1",
+		strings.Repeat("a", 64) + ".com",
+		strings.Repeat("a.", 127) + "com",
+	}
+	for _, path := range []string{"/allowlist", "/blocklist"} {
+		for _, method := range []string{http.MethodPost, http.MethodDelete} {
+			for _, domain := range invalid {
+				resp := doRequest(t, method, srv.URL+path, fmt.Sprintf(`{"domain":%q}`, domain))
+				resp.Body.Close()
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%s %s %q", method, path, domain)
+			}
+		}
+	}
+	require.Empty(t, obs.GetAllowlistDomains())
+	require.False(t, obs.AllowlistEnforced(), "a rejected rule must not turn enforcement on")
+	require.Empty(t, obs.GetDomainBlocklistEntries())
+
+	// Valid names, including underscores and surrounding noise, are kept
+	// in normalized form.
+	for _, tc := range []struct{ domain, want string }{
+		{" Example.COM. ", "example.com"},
+		{"_dmarc.example.com", "_dmarc.example.com"},
+		{"xn--bcher-kva.de", "xn--bcher-kva.de"},
+		{"my-host1.local", "my-host1.local"},
+	} {
+		resp := doRequest(t, http.MethodPost, srv.URL+"/blocklist", fmt.Sprintf(`{"domain":%q}`, tc.domain))
+		resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode, "%q", tc.domain)
+		require.True(t, obs.IsDomainBlocked(tc.want), "%q should be stored as %q", tc.domain, tc.want)
+	}
+}
+
+// The policy mutation handlers refuse oversized bodies without reading them
+// into memory.
+func TestHTTP_MutationHandlersLimitBodySize(t *testing.T) {
+	_, srv := newTestServer(t)
+	big := `{"domain":"example.com","reason":"` + strings.Repeat("x", maxRequestBodyBytes) + `"}`
+	for _, path := range []string{"/allowlist", "/blocklist"} {
+		for _, method := range []string{http.MethodPost, http.MethodDelete} {
+			resp := doRequest(t, method, srv.URL+path, big)
+			resp.Body.Close()
+			require.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode, "%s %s", method, path)
+		}
+	}
 }

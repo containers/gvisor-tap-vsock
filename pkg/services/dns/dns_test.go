@@ -894,7 +894,7 @@ func TestDNSOutboundAllowBlocked(t *testing.T) {
 
 	// Blocked domain should fail.
 	_, err = r.LookupHost(context.Background(), "blocked.com")
-	require.Error(t, err, "blocked.com should be blocked by outboundAllow")
+	requireNXDOMAIN(t, err, "blocked.com should be blocked by outboundAllow")
 }
 
 func TestDNSOutboundAllowAllowed(t *testing.T) {
@@ -957,7 +957,7 @@ func TestDNSDynamicAllowlistOnlyEnforces(t *testing.T) {
 
 	// With no static patterns, the dynamic allowlist alone must enforce.
 	_, err = r.LookupHost(context.Background(), "blocked.com")
-	require.Error(t, err, "blocked.com is not in the dynamic allowlist")
+	requireNXDOMAIN(t, err, "blocked.com is not in the dynamic allowlist")
 
 	ips, err := r.LookupHost(context.Background(), "api.github.com")
 	require.NoError(t, err)
@@ -965,10 +965,47 @@ func TestDNSDynamicAllowlistOnlyEnforces(t *testing.T) {
 	require.True(t, obs.ResolvedTo("api.github.com", "1.2.3.4"),
 		"answers given to the guest must be recorded for the SNI check")
 
-	// Removing the last dynamic entry turns enforcement off again.
+	// Removing the last dynamic entry keeps enforcement on: nothing resolves.
 	obs.RemoveAllowlistDomain("github.com")
 	_, err = r.LookupHost(context.Background(), "blocked.com")
+	requireNXDOMAIN(t, err, "removing the last entry must not open DNS")
+	_, err = r.LookupHost(context.Background(), "api.github.com")
+	requireNXDOMAIN(t, err, "api.github.com was removed from the allowlist")
+}
+
+// Names under a domain block are answered NXDOMAIN, and the refusal is
+// recorded, whether or not an allowlist is enforced; other names resolve.
+func TestDNSRefusesBlockedDomains(t *testing.T) {
+	upstream := &mockdns.Resolver{
+		Zones: map[string]mockdns.Zone{
+			"www.blocked.example.": {A: []string{"5.6.7.8"}},
+			"other.example.":       {A: []string{"1.2.3.4"}},
+		},
+	}
+	obs := filter.NewFilterObserver(0)
+	obs.AddDomainBlocklistEntry("blocked.example", "test")
+
+	nameserver, cleanup, err := startDNSServerWithObserver(upstream, nil, obs)
 	require.NoError(t, err)
+	defer cleanup()
+	time.Sleep(100 * time.Millisecond)
+	r := testResolver(nameserver)
+
+	_, err = r.LookupHost(context.Background(), "WWW.Blocked.Example")
+	requireNXDOMAIN(t, err, "a blocked name must be answered NXDOMAIN")
+	require.False(t, obs.ResolvedTo("www.blocked.example", "5.6.7.8"))
+	blocked := obs.GetDNSQueries("blocked")
+	require.Len(t, blocked, 1)
+	require.Equal(t, "www.blocked.example", blocked[0].Domain)
+
+	ips, err := r.LookupHost(context.Background(), "other.example")
+	require.NoError(t, err)
+	require.Contains(t, ips, "1.2.3.4")
+
+	// The block also wins over an allowlist entry for the same name.
+	obs.AddAllowlistDomain("blocked.example")
+	_, err = r.LookupHost(context.Background(), "www.blocked.example")
+	requireNXDOMAIN(t, err)
 }
 
 func TestDNSStaticAndDynamicAllowlistUnion(t *testing.T) {
@@ -994,7 +1031,7 @@ func TestDNSStaticAndDynamicAllowlistUnion(t *testing.T) {
 	_, err = r.LookupHost(context.Background(), "trusted.org")
 	require.NoError(t, err)
 	_, err = r.LookupHost(context.Background(), "blocked.com")
-	require.Error(t, err)
+	requireNXDOMAIN(t, err)
 }
 
 func TestDNSOutboundAllowLocalZoneNotAffected(t *testing.T) {
@@ -1029,6 +1066,36 @@ func TestDNSOutboundAllowLocalZoneNotAffected(t *testing.T) {
 	// Local zone should still resolve (addLocalAnswers handles it before allowlist check).
 	require.NotEqual(t, dns.RcodeNameError, m.Rcode, "local zone query should not be blocked by outboundAllow")
 	require.NotEmpty(t, m.Answer, "local zone should return an answer")
+}
+
+// A domain block applies to local-zone names too: they are refused with
+// NXDOMAIN and recorded, while other local names still resolve.
+func TestDNSDomainBlockAppliesToLocalZone(t *testing.T) {
+	obs := filter.NewFilterObserver(0)
+	obs.AddDomainBlocklistEntry("api.corp.internal", "test")
+	server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{{
+		Name:      "corp.internal.",
+		DefaultIP: net.ParseIP("192.168.1.1"),
+	}}, &mockdns.Resolver{Zones: map[string]mockdns.Zone{}}, nil, obs)
+	require.NoError(t, err)
+
+	query := func(name string) *dns.Msg {
+		m := &dns.Msg{Question: []dns.Question{{Name: name, Qtype: dns.TypeA, Qclass: dns.ClassINET}}}
+		m.SetReply(m)
+		server.handler.addAnswers(m)
+		return m
+	}
+
+	blocked := query("api.corp.internal.")
+	require.Equal(t, dns.RcodeNameError, blocked.Rcode)
+	require.Empty(t, blocked.Answer)
+	records := obs.GetDNSQueries("blocked")
+	require.Len(t, records, 1)
+	require.Equal(t, "api.corp.internal", records[0].Domain)
+
+	other := query("www.corp.internal.")
+	require.Equal(t, dns.RcodeSuccess, other.Rcode)
+	require.NotEmpty(t, other.Answer)
 }
 
 func TestDNSOutboundAllowCaseNormalization(t *testing.T) {
@@ -1301,3 +1368,54 @@ var _ = ginkgo.Describe("recorded answers", func() {
 		}
 	})
 })
+
+// requireNXDOMAIN checks that a lookup failed because the name does not
+// exist (NXDOMAIN), not for another reason such as SERVFAIL.
+func requireNXDOMAIN(t *testing.T, err error, msgAndArgs ...interface{}) {
+	t.Helper()
+	var dnsErr *net.DNSError
+	require.ErrorAs(t, err, &dnsErr, msgAndArgs...)
+	require.True(t, dnsErr.IsNotFound, append([]interface{}{"want NXDOMAIN, got %v"}, err)...)
+}
+
+// A/AAAA records that reach the guest through raw forwarding (an ANY query,
+// for example) are reported to DNSObserver like typed answers are.
+func TestDNSObserverSeesRawForwardedAddresses(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	upstreamSrv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		hdr := func(rrtype uint16) dns.RR_Header {
+			return dns.RR_Header{Name: "Any.Example.", Rrtype: rrtype, Class: dns.ClassINET, Ttl: 60}
+		}
+		m.Answer = append(m.Answer,
+			&dns.A{Hdr: hdr(dns.TypeA), A: net.ParseIP("192.0.2.20").To4()},
+			&dns.AAAA{Hdr: hdr(dns.TypeAAAA), AAAA: net.ParseIP("2001:db8::20")},
+			&dns.TXT{Hdr: hdr(dns.TypeTXT), Txt: []string{"not an address"}},
+		)
+		_ = w.WriteMsg(m)
+	})}
+	go func() { _ = upstreamSrv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = upstreamSrv.Shutdown() })
+
+	server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, &failingResolver{err: errors.New("unused")}, nil, nil)
+	require.NoError(t, err)
+	server.handler.nameservers = func() []string { return []string{pc.LocalAddr().String()} }
+	var names []string
+	var ips []string
+	server.SetAnswerObserver(func(name string, answered []net.IP) {
+		names = append(names, name)
+		for _, ip := range answered {
+			ips = append(ips, ip.String())
+		}
+	})
+
+	m := new(dns.Msg)
+	m.SetQuestion("any.example.", dns.TypeANY)
+	server.handler.addAnswers(m)
+
+	require.Len(t, m.Answer, 3)
+	require.Equal(t, []string{"any.example"}, names, "one call per name, without the trailing dot")
+	require.ElementsMatch(t, []string{"192.0.2.20", "2001:db8::20"}, ips)
+}

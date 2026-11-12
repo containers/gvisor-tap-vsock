@@ -78,6 +78,22 @@ func FilterAPITests(props FilterTestProps) {
 	})
 
 	ginkgo.It("should add and remove allowlist domains via API", func() {
+		// Adding a dynamic entry turns allowlist enforcement on for the whole
+		// gvproxy, which the other suites share. Register the restore before
+		// the request: the entry may be added even if the response is lost
+		// or an assertion below fails, and later specs would then lose
+		// outbound connectivity.
+		ginkgo.DeferCleanup(func() {
+			for _, req := range []struct{ method, path, body string }{
+				{http.MethodDelete, "/services/filter/allowlist", `{"domain":"test.integration.com"}`},
+				{http.MethodDelete, "/services/filter/allowlist/enforcement", ""},
+			} {
+				if r, e := filterDoRequest(client, req.method, req.path, req.body); e == nil {
+					r.Body.Close()
+				}
+			}
+		})
+
 		// Add domain
 		resp, err := filterDoRequest(client, http.MethodPost, "/services/filter/allowlist",
 			`{"domain":"test.integration.com"}`)
@@ -91,11 +107,12 @@ func FilterAPITests(props FilterTestProps) {
 		gomega.Expect(json.Unmarshal(body, &addResult)).Should(gomega.Succeed())
 		gomega.Expect(addResult["success"]).Should(gomega.BeTrue())
 
-		// Verify it appears in GET
+		// Verify it appears in GET, with enforcement on
 		result, err := filterGet(client, "/services/filter/allowlist")
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 		gomega.Expect(result["domains"]).Should(gomega.ContainElement(
 			gomega.HaveKeyWithValue("domain", "test.integration.com")))
+		gomega.Expect(result["enforced"]).Should(gomega.BeTrue())
 
 		// Remove domain
 		resp2, err := filterDoRequest(client, http.MethodDelete, "/services/filter/allowlist",
@@ -103,6 +120,21 @@ func FilterAPITests(props FilterTestProps) {
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 		defer resp2.Body.Close()
 		gomega.Expect(resp2.StatusCode).Should(gomega.Equal(http.StatusOK))
+
+		// Removing the last entry keeps enforcement on
+		result, err = filterGet(client, "/services/filter/allowlist")
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		gomega.Expect(result["enforced"]).Should(gomega.BeTrue())
+
+		// Turn enforcement off explicitly
+		resp3, err := filterDoRequest(client, http.MethodDelete, "/services/filter/allowlist/enforcement", "")
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		defer resp3.Body.Close()
+		gomega.Expect(resp3.StatusCode).Should(gomega.Equal(http.StatusOK))
+
+		result, err = filterGet(client, "/services/filter/allowlist")
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		gomega.Expect(result["enforced"]).Should(gomega.BeFalse())
 	})
 
 	ginkgo.It("should add and remove blocklist entries via API", func() {
@@ -220,7 +252,7 @@ func FilterObservabilityTests(props FilterTestProps) {
 	ginkgo.It("should record connections from VM traffic", func() {
 		// Make an outbound request, which goes through the TCP forwarder.
 		// Requests to the gateway's own services do not.
-		out, err := props.SSHExec("curl -sS --connect-timeout 10 -o /dev/null -w '%{http_code}' http://redhat.com")
+		out, err := props.SSHExec("curl -sS --connect-timeout 10 --max-time 30 -o /dev/null -w '%{http_code}' http://redhat.com")
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 		gomega.Expect(strings.TrimSpace(string(out))).ShouldNot(gomega.Or(gomega.BeEmpty(), gomega.Equal("000")))
 
@@ -270,13 +302,16 @@ func FilterBlockingTests(props FilterTestProps) {
 		resp.Body.Close()
 
 		// Step 1: verify redhat.com is reachable
-		out, err := props.SSHExec("curl -sS --connect-timeout 10 -o /dev/null -w '%{http_code}' http://redhat.com")
+		out, err := props.SSHExec("curl -sS --connect-timeout 10 --max-time 30 -o /dev/null -w '%{http_code}' http://redhat.com")
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "redhat.com should be reachable before blocking")
 		gomega.Expect(strings.TrimSpace(string(out))).ShouldNot(gomega.BeEmpty())
 
-		// Step 2: resolve redhat.com so DNS cache is populated
-		_, err = props.SSHExec("nslookup redhat.com")
+		// Step 2: resolve redhat.com so DNS cache is populated, and keep an
+		// address: once blocked, the name no longer resolves.
+		out, err = props.SSHExec("getent ahostsv4 redhat.com | awk 'NR==1 {print $1}'")
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		resolvedIP := strings.TrimSpace(string(out))
+		gomega.Expect(net.ParseIP(resolvedIP)).ShouldNot(gomega.BeNil(), "redhat.com should resolve to an IPv4 address: %q", resolvedIP)
 
 		// Ensure cleanup even if the test fails midway
 		ginkgo.DeferCleanup(func() {
@@ -294,8 +329,11 @@ func FilterBlockingTests(props FilterTestProps) {
 		gomega.Expect(resp.StatusCode).Should(gomega.Equal(http.StatusOK))
 		resp.Body.Close()
 
-		// Step 4: verify redhat.com is NOT reachable
-		_, err = props.SSHExec("curl -sS --connect-timeout 5 -o /dev/null http://redhat.com")
+		// Step 4: the name is refused, and the address resolved before the
+		// block is not reachable either.
+		_, err = props.SSHExec("getent hosts redhat.com")
+		gomega.Expect(err).Should(gomega.HaveOccurred(), "a blocked domain should not resolve")
+		_, err = props.SSHExec("curl -sS --connect-timeout 5 --max-time 15 -o /dev/null --resolve redhat.com:80:" + resolvedIP + " http://redhat.com")
 		gomega.Expect(err).Should(gomega.HaveOccurred(), "curl should fail when domain is in blocklist")
 
 		// Step 5: verify the blocked connection appears in the REST API with domain
@@ -334,7 +372,7 @@ func FilterBlockingTests(props FilterTestProps) {
 		resp.Body.Close()
 
 		// Step 7: verify redhat.com is reachable again
-		out, err = props.SSHExec("curl -sS --connect-timeout 10 -o /dev/null -w '%{http_code}' http://redhat.com")
+		out, err = props.SSHExec("curl -sS --connect-timeout 10 --max-time 30 -o /dev/null -w '%{http_code}' http://redhat.com")
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "curl should succeed after removing domain from blocklist")
 		gomega.Expect(strings.TrimSpace(string(out))).ShouldNot(gomega.BeEmpty())
 	})

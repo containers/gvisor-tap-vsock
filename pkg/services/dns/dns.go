@@ -209,12 +209,23 @@ func (h *dnsHandler) hasAddresses(name string) bool {
 
 func (h *dnsHandler) addAnswers(m *dns.Msg) {
 	for _, q := range m.Question {
+		domain := strings.ToLower(strings.TrimSuffix(q.Name, "."))
+		// A domain block refuses the name before anything else, local
+		// zones included, so its addresses are not handed out while the
+		// block is in place.
+		if h.observer != nil && h.observer.IsDomainBlocked(domain) {
+			log.Debugf("Blocking DNS query for %q (domain blocklist)", domain)
+			h.observer.RecordDNS(domain, false)
+			m.Rcode = dns.RcodeNameError
+			return
+		}
+
+		// Local zones are exempt from the allowlist.
 		if done := h.addLocalAnswers(m, q); done {
 			return
 		}
 
 		// Check outbound allowlist before upstream resolution.
-		domain := strings.ToLower(strings.TrimSuffix(q.Name, "."))
 		if filter.AllowlistActive(h.outboundAllow, h.observer) {
 			if !filter.DomainAllowed(domain, h.outboundAllow, h.observer) {
 				log.Debugf("Blocking DNS query for %q (not in allowlist)", domain)
@@ -376,6 +387,40 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
 // addAnswersFromNameservers forwards the raw query q to the host's upstream
 // nameservers and copies the response back into m. It is used as the fallback
 // for record types that the typed net.Resolver cannot resolve.
+// observeForwardedAddresses reports the A and AAAA records of a raw upstream
+// reply to the answer observer, one call per name, as the typed lookups do.
+// A name that matches the question is reported as it was queried.
+func (h *dnsHandler) observeForwardedAddresses(q dns.Question, answers []dns.RR) {
+	if h.answerObserver == nil {
+		return
+	}
+	var names []string
+	byName := map[string][]net.IP{}
+	for _, rr := range answers {
+		var ip net.IP
+		switch rr := rr.(type) {
+		case *dns.A:
+			ip = rr.A
+		case *dns.AAAA:
+			ip = rr.AAAA
+		default:
+			continue
+		}
+		name := rr.Header().Name
+		if strings.EqualFold(name, q.Name) {
+			name = q.Name
+		}
+		name = strings.TrimSuffix(name, ".")
+		if _, seen := byName[name]; !seen {
+			names = append(names, name)
+		}
+		byName[name] = append(byName[name], ip)
+	}
+	for _, name := range names {
+		h.answerObserver(name, byName[name])
+	}
+}
+
 func (h *dnsHandler) addAnswersFromNameservers(m *dns.Msg, q dns.Question) {
 	nameservers := h.nameservers()
 	if len(nameservers) == 0 {
@@ -400,6 +445,7 @@ func (h *dnsHandler) addAnswersFromNameservers(m *dns.Msg, q dns.Question) {
 		m.Answer = append(m.Answer, resp.Answer...)
 		m.Ns = append(m.Ns, resp.Ns...)
 		m.Rcode = resp.Rcode
+		h.observeForwardedAddresses(q, resp.Answer)
 		return
 	}
 

@@ -39,7 +39,11 @@ Lists all tracked connections (both allowed and blocked) with aggregated statist
 }
 ```
 
-The `domain` field is populated from the TLS SNI (for HTTPS connections) or from the DNS cache (for plain HTTP connections where the VM resolved the domain through gvisor-tap-vsock's DNS handler). The `sni` field is kept for backward compatibility and contains the raw TLS Server Name Indication value.
+The `domain` field is populated from the TLS SNI or from the DNS cache (when the VM resolved the domain through gvisor-tap-vsock's DNS handler). The SNI is only read from connections to port 443 while an allowlist is enforced; other connections, including HTTPS without an enforced allowlist, are not inspected and take their domain from the DNS cache. The `sni` field is kept for backward compatibility and contains the TLS Server Name Indication, normalized: lowercased, with a trailing dot removed.
+
+A record keeps the first non-empty `sni` and `domain` it was given. Later DNS answers change the label given to new records, not the labels already stored in history.
+
+Only traffic that reaches the TCP, UDP and ICMP forwarders (ICMP echo requests) is filtered and recorded. Services gvproxy answers itself on the gateway address, such as the embedded DNS server, never reach them. Other traffic is filtered even when it is addressed to the gateway: `blockAllOutbound` blocks it, and an enforced allowlist lets traffic to the gateway address (`192.168.127.1` by default) through without inspection, while other non-443 TCP and all other UDP are blocked.
 
 `protocol` is `tcp`, `udp` or `icmp`. ICMP records are ICMP echo requests (pings) the VM sent to external hosts; ICMP has no ports, so their `destination_port` is `0`, and every ping counts once in `count`.
 
@@ -95,13 +99,18 @@ Get current allowlist entries. Dynamic entries are shown as domain names; config
   ],
   "config_patterns": [
     "^.*\\.example\\.com$"
-  ]
+  ],
+  "enforced": true
 }
 ```
+
+`enforced` reports whether allowlist enforcement is on (see [Notes](#notes)).
 
 #### `POST /services/filter/allowlist`
 
 Add a domain to the dynamic allowlist at runtime. The domain and all its subdomains will be allowed.
+
+The domain is normalized before it is stored: lowercased, with surrounding spaces and a trailing dot removed. The response returns the normalized name. A name that is empty after normalization, or that is not a host name (a URL, a path, a port, a wildcard, an IP address, characters other than letters, digits, `-` and `_`, or a name longer than 253 characters or with a label longer than 63), is rejected with `400 Bad Request`. The same applies to `DELETE /services/filter/allowlist` and to domains in the blocklist endpoints.
 
 **Request:**
 ```json
@@ -146,9 +155,30 @@ Remove a domain from the dynamic allowlist. Config-sourced patterns cannot be re
 }
 ```
 
+#### `DELETE /services/filter/allowlist/enforcement`
+
+Turn off allowlist enforcement that was started by the dynamic allowlist. Adding a dynamic entry turns enforcement on, and removing the last entry does not turn it off (an empty allowlist allows nothing), so this is the only way to give the VM back its full outbound connectivity without restarting gvproxy. Adding a dynamic entry afterwards turns enforcement on again.
+
+**Response:**
+```json
+{
+  "success": true,
+  "enforced": false
+}
+```
+
+Returns `409 Conflict`, leaving enforcement on, when dynamic allowlist entries remain (remove them first) or when config patterns (`outboundAllow`) enforce the allowlist:
+```json
+{
+  "success": false,
+  "enforced": true,
+  "error": "dynamic allowlist entries remain; remove them first"
+}
+```
+
 ### Blocklist Management
 
-The blocklist supports two blocking modes: **IP-based** (block a specific IP:port:protocol, or an IP for ICMP) and **domain-based** (block all traffic to a domain and its subdomains, regardless of port or protocol). Blocking `example.com` automatically blocks `www.example.com`, `mail.example.com`, etc. Domain-based blocking works by looking up the IP→domain mapping from the DNS cache — the VM must have resolved the domain through gvisor-tap-vsock's DNS handler for domain blocking to take effect.
+The blocklist supports two blocking modes: **IP-based** (block a specific IP:port:protocol, or an IP for ICMP) and **domain-based** (block all traffic to a domain and its subdomains, regardless of port or protocol). Blocking `example.com` automatically blocks `www.example.com`, `mail.example.com`, etc. Domain-based blocking works by address: when a domain block is added, it takes the addresses for matching names that are still in the DNS cache, and while it is in place, the DNS handler answers queries for matching names with `NXDOMAIN` (recorded as blocked DNS queries, local zones included), so no new addresses are handed out. These addresses stay blocked until the rule is removed, however full the DNS cache gets afterwards. Not covered, so block them by IP: an address the VM was given for the domain but that the DNS cache (capped at `maxFilterHistory`) had already evicted when the block was added; an address whose entry is still cached but no longer lists the domain, because each address keeps at most 32 names and newer names sharing it pushed the domain out; an address recorded under another name, as when the VM asks for the domain's CNAME and then looks up the target's address, or gets the address in a forwarded reply (an `ANY` query, for example) whose A or AAAA record names the CNAME target (a plain A or AAAA query for the domain is recorded under the domain, even when upstream followed a CNAME); and an address the VM obtained elsewhere (another resolver, DNS over HTTPS, a hard-coded IP). The VM must have resolved the domain through gvisor-tap-vsock's DNS handler for the block to apply to it.
 
 #### `GET /services/filter/blocklist`
 
@@ -180,7 +210,7 @@ Get current dynamic blocklist entries (both IP-based and domain-based).
 
 Block by IP:port:protocol or by domain name. Blocking a domain automatically includes all its subdomains.
 
-`protocol` must be `tcp`, `udp` or `icmp`. `port` is required for `tcp` and `udp`, and must be omitted for `icmp`.
+`protocol` must be `tcp`, `udp` or `icmp`. `port` is required for `tcp` and `udp`, and must be omitted for `icmp`. `ip` must be a valid IPv4 or IPv6 address, otherwise the request is rejected with `400 Bad Request`; it is stored in canonical form, so `2001:DB8::0:1` and `2001:db8::1` are the same entry. Blocklist entries apply to the address the VM connects to, before NAT, which is also the address connection records show.
 
 **IP-based request:**
 ```json
@@ -296,8 +326,23 @@ Server-Sent Events (SSE) stream for real-time filtering decisions.
 - `connection_allowed` - Connection allowed
 - `dns_blocked` - DNS query blocked
 - `dns_allowed` - DNS query allowed
-- `allowlist_updated` - Allowlist pattern added/removed
+- `allowlist_updated` - Allowlist pattern added/removed, or enforcement disabled (`"action":"enforcement_disabled"`)
 - `blocklist_updated` - Blocklist entry added/removed
+
+Connection events carry a `reason`:
+
+| Reason | Meaning |
+|--------|---------|
+| `allowed` | No policy restricted the connection |
+| `allowlist match` | The TLS SNI matched the allowlist |
+| `dial filter` | The embedder's `DialFilter` refused the connection |
+| `dynamic blocklist` | The destination is in the dynamic blocklist |
+| `blockAllOutbound` | `blockAllOutbound` is set |
+| `not in allowlist` | An allowlist is enforced and the destination is not covered by it |
+| `SNI parse error` | No SNI could be read from the TLS ClientHello |
+| `SNI does not match destination` | The SNI does not resolve to the destination address |
+
+Connection records and events are policy decisions: an allowed connection is recorded when the policy lets it through, before gvproxy dials the destination, whether or not that dial then succeeds.
 
 **Event Format:**
 ```
@@ -317,9 +362,13 @@ curl --unix-socket /tmp/gvproxy-services.sock \
   http://localhost/services/filter/events
 ```
 
+The stream needs a connection that supports write deadlines, as gvproxy's services server does: each write gets its own deadline, so a client that stops reading is dropped. A handler served through a `ResponseWriter` without write deadlines (for example, `Mux()` embedded in another server that hides them) answers `500 Internal Server Error` instead of opening an unbounded stream.
+
 **Usage with JavaScript:**
+
+A browser cannot connect to a Unix socket: with the services API on a Unix socket, as in the examples here, `EventSource` needs an HTTP endpoint on the same origin as the page that forwards to the socket (and that you protect, since the API changes filtering policy). For example, behind a reverse proxy serving `/services/filter/` from the socket:
 ```javascript
-const eventSource = new EventSource('http://localhost/services/filter/events');
+const eventSource = new EventSource('/services/filter/events');
 
 eventSource.addEventListener('connection_blocked', (e) => {
   const data = JSON.parse(e.data);
@@ -370,11 +419,11 @@ curl --unix-socket /tmp/gvproxy-services.sock \
 
 ### Testing Script
 
-A test script is provided: `scripts/test-filter-api.sh`
+A test script is provided: `scripts/test-filter-api.sh`. Set `SOCK` to the services socket (default `/tmp/gvproxy-services.sock`). The script exits with an error as soon as a request fails, and undoes its allowlist and blocklist changes on exit. That cleanup is best effort: if the socket becomes unreachable during the run, the cleanup requests fail too, and the VM can be left with the script's rules or with an enforced, empty allowlist that blocks ordinary outbound connections. It also assumes it is the only client changing the filter while it runs: the API has no rule IDs, so it cannot tell its own rule from the same rule added by another client meanwhile, and its cleanup would remove that rule too. Requests also carry no instance identity, so if gvproxy is restarted on the same socket during the run, the cleanup changes the new instance's rules instead. Run it against a disposable VM that nothing else manages, or after a failed run check `GET /services/filter/allowlist` and `GET /services/filter/blocklist` and restore them (remove leftover entries, and `DELETE /services/filter/allowlist/enforcement` if enforcement was off before).
 
 ```bash
 chmod +x scripts/test-filter-api.sh
-./scripts/test-filter-api.sh
+SOCK=./tmp/gvproxy-qemu-services.sock ./scripts/test-filter-api.sh
 ```
 
 ## Configuration
@@ -470,6 +519,7 @@ import (
     "bytes"
     "encoding/json"
     "fmt"
+    "log"
     "net"
     "net/http"
 )
@@ -484,31 +534,50 @@ func main() {
     }
 
     // Get stats
-    resp, _ := client.Get("http://localhost/services/filter/stats")
+    resp, err := client.Get("http://localhost/services/filter/stats")
+    if err != nil {
+        log.Fatal(err)
+    }
     defer resp.Body.Close()
-    
+    if resp.StatusCode != http.StatusOK {
+        log.Fatalf("stats: %s", resp.Status)
+    }
+
     var stats map[string]interface{}
-    json.NewDecoder(resp.Body).Decode(&stats)
+    if err := json.NewDecoder(resp.Body).Decode(&stats); err != nil {
+        log.Fatal(err)
+    }
     fmt.Printf("Total connections: %v\n", stats["total_connections"])
 
     // Add to allowlist (allows domain + all subdomains)
-    payload := map[string]string{"domain": "example.com"}
-    body, _ := json.Marshal(payload)
-    resp, _ = client.Post(
+    body, err := json.Marshal(map[string]string{"domain": "example.com"})
+    if err != nil {
+        log.Fatal(err)
+    }
+    resp, err = client.Post(
         "http://localhost/services/filter/allowlist",
         "application/json",
         bytes.NewBuffer(body),
     )
+    if err != nil {
+        log.Fatal(err)
+    }
     defer resp.Body.Close()
+    if resp.StatusCode != http.StatusOK {
+        log.Fatalf("allowlist: %s", resp.Status)
+    }
 }
 ```
 
 ## Notes
 
-- **Memory Management**: Connection and DNS history is capped by `maxFilterHistory` (default 10000 entries per map). When the limit is reached the oldest entry is evicted automatically. History can also be cleared manually with `DELETE /services/filter/history`
-- **Domain Matching**: Both allowlist and blocklist use domain names. Adding `example.com` automatically matches `example.com` and all subdomains (`www.example.com`, `api.example.com`, etc.)
+- **Memory Management**: Connection and DNS history is capped by `maxFilterHistory` (default 10000 entries per map). When the limit is reached the entry seen longest ago is evicted automatically. History can also be cleared manually with `DELETE /services/filter/history`
+- **Domain Matching**: Both allowlist and blocklist use domain names. Adding `example.com` automatically matches `example.com` and all subdomains (`www.example.com`, `api.example.com`, etc.). Matching is case-insensitive, and a trailing dot is ignored.
+- **Order of Checks**: For each outbound connection, destinations that are never forwarded (link-local addresses unless `ec2MetadataAccess` is set, broadcast, and ICMP other than echo requests) are dropped first. Then the embedder's `DialFilter` is consulted, then the dynamic blocklist, then `blockAllOutbound` and the allowlist.
 - **Config vs Dynamic**: The YAML config file uses regex patterns for the allowlist (`outboundAllow`). The REST API uses plain domain names. Config-sourced patterns cannot be removed via the API.
-- **Enforcement**: Allowlist enforcement is on while the config allowlist or the dynamic allowlist has at least one entry. A domain is allowed if it matches either list, for both DNS queries and TLS connections (SNI). Adding the first dynamic entry while no config patterns are set turns enforcement on immediately (only DNS, gateway traffic and TLS to allowed domains pass), and removing the last one turns it off again.
-- **SNI Destination Check**: A TLS connection is only allowed when its destination IP is an address the SNI name resolves to. Addresses the embedded DNS handler returned to the VM for that name are accepted directly, so CDNs that rotate their answers do not cause false blocks. Otherwise the name is resolved with the host's resolver.
+- **Enforcement**: Allowlist enforcement is on while the config allowlist or the dynamic allowlist has at least one entry. A domain is allowed if it matches either list, for both DNS queries and TLS connections (SNI). Adding the first dynamic entry while no config patterns are set turns enforcement on immediately (only DNS, gateway traffic and TLS to allowed domains pass). Enforcement then stays on: removing the last dynamic entry leaves an empty allowlist that allows nothing, rather than opening all outbound traffic. Turn it off explicitly with `DELETE /services/filter/allowlist/enforcement`.
+- **SNI Destination Check**: While an allowlist is enforced, a TLS connection to port 443 is only allowed when its destination IP is an address the SNI name resolves to. Without an enforced allowlist, connections are not inspected and this check does not run. Addresses the embedded DNS handler answered for that name within the last 10 minutes, from upstream or from a local zone, are accepted directly, so CDNs that rotate their answers do not cause false blocks. Otherwise the name is resolved with the host's resolver. An answer is recorded just before its reply is sent, so a VM that connects as soon as it has the reply finds it recorded; if sending the reply fails, the answer still counts, although the VM never received it. The allowlist and the exact address comparison still apply. The check compares the SNI name with the address the VM dialed. If a NAT mapping translates that address, gvproxy then connects to the translated endpoint, so a NAT entry the operator configured is honoured, and the name-to-address check says nothing about where that entry points. An embedder that must also restrict the translated endpoint can refuse it with `DialFilter`, which receives both addresses and runs before the TLS inspection.
+- **DNS Caches**: The IP→domain cache (used for labeling and domain blocking) and the record of DNS answers (used for the SNI check) are each capped at `maxFilterHistory` entries, evicting the oldest. DNS answers also expire after 10 minutes. The IP→domain cache does not expire with time. It keeps up to 32 names per address, so a domain block still applies when another name, such as a CDN alias, resolves to the same address; records are labeled with the name answered most recently. Domain blocks keep their own addresses (see Blocklist Management), so evicting an entry from this cache does not lift a block.
+- **TLS Inspection Limit**: Connections to port 443 that wait for their ClientHello under an enforced allowlist count against `tcpMaxInFlight` until gvproxy has dialed the destination, like connections still being dialed. A ClientHello may be up to 64 KiB, split into up to 64 TLS records (smaller ones into more records, within the same total size); larger ones are blocked as an `SNI parse error`.
 - **SSE Buffering**: SSE subscriber channels are buffered. Slow consumers may miss events.
 - **Thread Safety**: All API operations are thread-safe
