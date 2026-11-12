@@ -26,8 +26,6 @@ func icmpBlocked(blockAllOutbound bool, allowlistActive bool) bool {
 }
 
 func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, blockAllOutbound bool, outboundAllow []*regexp.Regexp, observer *filter.FilterObserver, dialFilter func(types.DialRequest) error) *Forwarder {
-	allowlistActive := len(outboundAllow) > 0
-
 	return NewForwarder(s, func(r *ICMPForwarderRequest) {
 		localAddress := r.ID().LocalAddress
 
@@ -69,29 +67,32 @@ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mut
 			if err := dialFilter(dialRequest("icmp", localAddress, dialAddress, 0)); err != nil {
 				log.Debugf("dial filter refused icmp %s: %v", dialAddress, err)
 				if observer != nil {
-					observer.RecordConnection("icmp", localAddress.String(), 0, "", false)
+					observer.RecordConnectionDecision("icmp", localAddress.String(), 0, "", false, filter.ReasonDialFilter)
 				}
 				return
 			}
 		}
 		if observer != nil && observer.IsBlocked("icmp", localAddress.String(), 0) {
 			log.Debugf("Blocking ICMP echo to %s due to dynamic blocklist", localAddress.String())
-			observer.RecordConnection("icmp", localAddress.String(), 0, "", false)
+			observer.RecordConnectionDecision("icmp", localAddress.String(), 0, "", false, filter.ReasonBlocklist)
 			return
 		}
-		if icmpBlocked(blockAllOutbound, allowlistActive) {
+		// Evaluated per request: the dynamic allowlist can change at runtime.
+		if icmpBlocked(blockAllOutbound, filter.AllowlistActive(outboundAllow, observer)) {
+			reason := filter.ReasonNotInAllowlist
 			if blockAllOutbound {
+				reason = filter.ReasonBlockAllOutbound
 				log.Debugf("Blocking outbound ICMP echo to %s (blockAllOutbound=true)", localAddress.String())
 			} else {
 				log.Debugf("Blocking outbound ICMP echo to %s (outboundAllow active)", localAddress.String())
 			}
 			if observer != nil {
-				observer.RecordConnection("icmp", localAddress.String(), 0, "", false)
+				observer.RecordConnectionDecision("icmp", localAddress.String(), 0, "", false, reason)
 			}
 			return
 		}
 		if observer != nil {
-			observer.RecordConnection("icmp", localAddress.String(), 0, "", true)
+			observer.RecordConnectionDecision("icmp", localAddress.String(), 0, "", true, filter.ReasonAllowed)
 		}
 
 		// Apply NAT translation if needed

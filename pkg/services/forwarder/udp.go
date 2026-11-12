@@ -40,7 +40,6 @@ func udpRoutingAction(
 }
 
 func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool, blockAllOutbound bool, outboundAllow []*regexp.Regexp, gatewayIP net.IP, observer *filter.FilterObserver, dialFilter func(types.DialRequest) error) *udp.Forwarder {
-	allowlistActive := len(outboundAllow) > 0
 	var gatewayAddr tcpip.Address
 	if gatewayIP != nil {
 		gatewayAddr = tcpip.AddrFrom4Slice(gatewayIP.To4())
@@ -48,48 +47,55 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
 
 	return udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
 		localAddress := r.ID().LocalAddress
+		localPort := r.ID().LocalPort
 
-		// Check dynamic blocklist first
-		if observer != nil && observer.IsBlocked("udp", localAddress.String(), r.ID().LocalPort) {
-			log.Debugf("Blocking UDP due to dynamic blocklist: %s:%d", localAddress.String(), r.ID().LocalPort)
-			observer.RecordConnection("udp", localAddress.String(), r.ID().LocalPort, "", false)
-			return true
-		}
-
-		action := udpRoutingAction(localAddress, blockAllOutbound, allowlistActive, gatewayAddr)
-		if action == udpBlock {
-			if blockAllOutbound {
-				log.Debugf("Blocking outbound UDP to %s:%d (blockAllOutbound=true)",
-					localAddress.String(), r.ID().LocalPort)
-			} else {
-				log.Debugf("Blocking outbound UDP to %s:%d (outboundAllow active, non-gateway)",
-					localAddress.String(), r.ID().LocalPort)
-			}
-			if observer != nil {
-				observer.RecordConnection("udp", localAddress.String(), r.ID().LocalPort, "", false)
-			}
-			return true
-		}
-
+		// Destinations that are never forwarded are dropped first, before
+		// the embedder's dial filter and the filtering policy.
 		if (!ec2MetadataAccess) && linkLocal().Contains(localAddress) || (localAddress == header.IPv4Broadcast) {
 			return true
 		}
 
-		natLock.Lock()
-		if replaced, ok := nat[localAddress]; ok {
-			localAddress = replaced
+		// Requests are recorded under the address the guest sent to, as the
+		// blocklist uses it; NAT only changes where the forwarder dials.
+		record := func(allowed bool, reason string) {
+			if observer != nil {
+				observer.RecordConnectionDecision("udp", localAddress.String(), localPort, "", allowed, reason)
+			}
 		}
-		natLock.Unlock()
+		dialAddress := translate(nat, natLock, localAddress)
+		address := net.JoinHostPort(dialAddress.String(), strconv.Itoa(int(localPort)))
 
-		address := net.JoinHostPort(localAddress.String(), strconv.Itoa(int(r.ID().LocalPort)))
+		// The embedder's dial filter goes first, as for TCP and ICMP.
 		if dialFilter != nil {
-			if err := dialFilter(dialRequest("udp", r.ID().LocalAddress, localAddress, r.ID().LocalPort)); err != nil {
+			if err := dialFilter(dialRequest("udp", localAddress, dialAddress, localPort)); err != nil {
 				log.Debugf("dial filter refused udp %s: %v", address, err)
-				if observer != nil {
-					observer.RecordConnection("udp", r.ID().LocalAddress.String(), r.ID().LocalPort, "", false)
-				}
+				record(false, filter.ReasonDialFilter)
 				return true
 			}
+		}
+
+		// Then the dynamic blocklist.
+		if observer != nil && observer.IsBlocked("udp", localAddress.String(), localPort) {
+			log.Debugf("Blocking UDP due to dynamic blocklist: %s:%d", localAddress.String(), localPort)
+			record(false, filter.ReasonBlocklist)
+			return true
+		}
+
+		// Evaluated per request: the dynamic allowlist can change at runtime.
+		allowlistActive := filter.AllowlistActive(outboundAllow, observer)
+		action := udpRoutingAction(localAddress, blockAllOutbound, allowlistActive, gatewayAddr)
+		if action == udpBlock {
+			reason := filter.ReasonNotInAllowlist
+			if blockAllOutbound {
+				reason = filter.ReasonBlockAllOutbound
+				log.Debugf("Blocking outbound UDP to %s:%d (blockAllOutbound=true)",
+					localAddress.String(), localPort)
+			} else {
+				log.Debugf("Blocking outbound UDP to %s:%d (outboundAllow active, non-gateway)",
+					localAddress.String(), localPort)
+			}
+			record(false, reason)
+			return true
 		}
 
 		var wq waiter.Queue
@@ -103,10 +109,10 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
 			return false
 		}
 
-		// Record successful connection
-		if observer != nil {
-			observer.RecordConnection("udp", localAddress.String(), r.ID().LocalPort, "", true)
-		}
+		// Records are policy decisions: the request is recorded as allowed
+		// although the host socket is only opened when the first datagram
+		// is forwarded.
+		record(true, filter.ReasonAllowed)
 
 		p, _ := NewUDPProxy(&autoStoppingListener{underlying: gonet.NewUDPConn(&wq, ep)}, func(_ net.Addr) (net.Conn, error) {
 			return net.Dial("udp", address)

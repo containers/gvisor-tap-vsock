@@ -929,6 +929,74 @@ func TestDNSOutboundAllowAllowed(t *testing.T) {
 	require.Contains(t, ips, "1.2.3.4")
 }
 
+func testResolver(nameserver string) *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 5 * time.Second}
+			return d.DialContext(ctx, network, nameserver)
+		},
+	}
+}
+
+func TestDNSDynamicAllowlistOnlyEnforces(t *testing.T) {
+	upstream := &mockdns.Resolver{
+		Zones: map[string]mockdns.Zone{
+			"api.github.com.": {A: []string{"1.2.3.4"}},
+			"blocked.com.":    {A: []string{"5.6.7.8"}},
+		},
+	}
+	obs := filter.NewFilterObserver(0)
+	obs.AddAllowlistDomain("github.com")
+
+	nameserver, cleanup, err := startDNSServerWithObserver(upstream, nil, obs)
+	require.NoError(t, err)
+	defer cleanup()
+	time.Sleep(100 * time.Millisecond)
+	r := testResolver(nameserver)
+
+	// With no static patterns, the dynamic allowlist alone must enforce.
+	_, err = r.LookupHost(context.Background(), "blocked.com")
+	require.Error(t, err, "blocked.com is not in the dynamic allowlist")
+
+	ips, err := r.LookupHost(context.Background(), "api.github.com")
+	require.NoError(t, err)
+	require.Contains(t, ips, "1.2.3.4")
+	require.True(t, obs.ResolvedTo("api.github.com", "1.2.3.4"),
+		"answers given to the guest must be recorded for the SNI check")
+
+	// Removing the last dynamic entry turns enforcement off again.
+	obs.RemoveAllowlistDomain("github.com")
+	_, err = r.LookupHost(context.Background(), "blocked.com")
+	require.NoError(t, err)
+}
+
+func TestDNSStaticAndDynamicAllowlistUnion(t *testing.T) {
+	upstream := &mockdns.Resolver{
+		Zones: map[string]mockdns.Zone{
+			"static.example.com.": {A: []string{"1.1.1.1"}},
+			"trusted.org.":        {A: []string{"2.2.2.2"}},
+			"blocked.com.":        {A: []string{"3.3.3.3"}},
+		},
+	}
+	obs := filter.NewFilterObserver(0)
+	obs.AddAllowlistDomain("trusted.org")
+	static := []*regexp.Regexp{regexp.MustCompile(`^.*\.example\.com$`)}
+
+	nameserver, cleanup, err := startDNSServerWithObserver(upstream, static, obs)
+	require.NoError(t, err)
+	defer cleanup()
+	time.Sleep(100 * time.Millisecond)
+	r := testResolver(nameserver)
+
+	_, err = r.LookupHost(context.Background(), "static.example.com")
+	require.NoError(t, err)
+	_, err = r.LookupHost(context.Background(), "trusted.org")
+	require.NoError(t, err)
+	_, err = r.LookupHost(context.Background(), "blocked.com")
+	require.Error(t, err)
+}
+
 func TestDNSOutboundAllowLocalZoneNotAffected(t *testing.T) {
 	upstream := &mockdns.Resolver{
 		Zones: map[string]mockdns.Zone{},
@@ -997,6 +1065,10 @@ func TestDNSOutboundAllowCaseNormalization(t *testing.T) {
 }
 
 func startDNSServer(upstream upstreamResolver, outboundAllow []*regexp.Regexp) (string, func(), error) {
+	return startDNSServerWithObserver(upstream, outboundAllow, nil)
+}
+
+func startDNSServerWithObserver(upstream upstreamResolver, outboundAllow []*regexp.Regexp, observer *filter.FilterObserver) (string, func(), error) {
 	udpConn, err := net.ListenPacket("udp", "127.0.0.1:5354")
 	if err != nil {
 		return "", nil, err
@@ -1007,7 +1079,7 @@ func startDNSServer(upstream upstreamResolver, outboundAllow []*regexp.Regexp) (
 		return "", nil, err
 	}
 
-	server, err := NewWithUpstreamResolver(udpConn, tcpLn, nil, upstream, outboundAllow, nil)
+	server, err := NewWithUpstreamResolver(udpConn, tcpLn, nil, upstream, outboundAllow, observer)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1107,12 +1179,125 @@ var _ = ginkgo.Describe("dns answer observer", func() {
 			names = append(names, name)
 		})
 
-		m := new(dns.Msg)
-		m.SetQuestion("Mixed.Example.", dns.TypeA)
-		withObserver.handler.addAnswers(m)
+		r := new(dns.Msg)
+		r.SetQuestion("Mixed.Example.", dns.TypeA)
+		m := withObserver.handler.respond(r, dns.MaxMsgSize)
 
 		gomega.Expect(m.Answer).To(gomega.HaveLen(1))
 		gomega.Expect(names).To(gomega.Equal([]string{"Mixed.Example"}))
 		gomega.Expect(observer.LookupDomain("192.0.2.20")).To(gomega.Equal("mixed.example"))
+	})
+})
+
+var _ = ginkgo.Describe("filter observer recording", func() {
+	ginkgo.It("records an allowed query once even when the upstream lookup fails", func() {
+		observer := filter.NewFilterObserver(100)
+		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, &failingResolver{err: errors.New("timeout")}, nil, observer)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		for _, qtype := range []uint16{dns.TypeA, dns.TypeTXT} {
+			m := new(dns.Msg)
+			m.SetQuestion("Fails.Example.", qtype)
+			server.handler.addAnswers(m)
+		}
+
+		queries := observer.GetDNSQueries("allowed")
+		gomega.Expect(queries).To(gomega.HaveLen(1))
+		gomega.Expect(queries[0].Domain).To(gomega.Equal("fails.example"))
+		gomega.Expect(queries[0].Count).To(gomega.Equal(int64(2)))
+	})
+
+	ginkgo.It("records a successful query once", func() {
+		observer := filter.NewFilterObserver(100)
+		upstream := &addressOnlyResolver{ips: []net.IPAddr{{IP: net.ParseIP("203.0.113.7")}}}
+		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream, nil, observer)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		m := new(dns.Msg)
+		m.SetQuestion("ok.example.", dns.TypeA)
+		server.handler.addAnswers(m)
+
+		queries := observer.GetDNSQueries("allowed")
+		gomega.Expect(queries).To(gomega.HaveLen(1))
+		gomega.Expect(queries[0].Count).To(gomega.Equal(int64(1)))
+	})
+})
+
+// Local zone answers are real answers the guest connects to, so the
+// filter observer must learn them too: otherwise a TLS connection to a
+// local name fails the SNI check and a domain block on it never applies.
+// The embedder's answer observer only sees upstream answers.
+var _ = ginkgo.Describe("local zone answers", func() {
+	ginkgo.It("records them in the filter observer only", func() {
+		observer := filter.NewFilterObserver(100)
+		zones := []types.Zone{{
+			Name:    "corp.internal.",
+			Records: []types.Record{{Name: "api", IP: net.ParseIP("10.20.30.40")}},
+		}}
+		server, err := NewWithUpstreamResolver(nil, nil, zones, &failingResolver{err: errors.New("unused")}, nil, observer)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		called := false
+		server.SetAnswerObserver(func(string, []net.IP) { called = true })
+
+		r := new(dns.Msg)
+		r.SetQuestion("API.corp.internal.", dns.TypeA)
+		m := server.handler.respond(r, dns.MaxMsgSize)
+
+		gomega.Expect(m.Answer).To(gomega.HaveLen(1))
+		gomega.Expect(observer.ResolvedTo("api.corp.internal", "10.20.30.40")).To(gomega.BeTrue())
+		gomega.Expect(observer.LookupDomain("10.20.30.40")).To(gomega.Equal("api.corp.internal"))
+		gomega.Expect(called).To(gomega.BeFalse())
+	})
+})
+
+var _ = ginkgo.Describe("recorded answers", func() {
+	// A local record with an IPv6 address has no A form. Answering an A
+	// query with it sent 0.0.0.0, and the observer recorded an address the
+	// guest never received; the name gets no A answer instead.
+	ginkgo.It("does not answer or record an IPv6 local record for an A query", func() {
+		observer := filter.NewFilterObserver(100)
+		zones := []types.Zone{{
+			Name:    "corp.internal.",
+			Records: []types.Record{{Name: "v6", IP: net.ParseIP("fd00::1")}},
+		}}
+		server, err := NewWithUpstreamResolver(nil, nil, zones, &failingResolver{err: errors.New("unused")}, nil, observer)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+		r := new(dns.Msg)
+		r.SetQuestion("v6.corp.internal.", dns.TypeA)
+		m := server.handler.respond(r, dns.MaxMsgSize)
+
+		gomega.Expect(m.Rcode).To(gomega.Equal(dns.RcodeSuccess))
+		gomega.Expect(m.Answer).To(gomega.BeEmpty())
+		gomega.Expect(observer.LookupDomain("fd00::1")).To(gomega.BeEmpty())
+	})
+
+	// Only addresses that reach the guest are recorded: a UDP reply without
+	// EDNS0 is truncated to 512 bytes, and the addresses cut from it must
+	// not pass the SNI check without a host lookup.
+	ginkgo.It("records only the addresses left after truncation", func() {
+		var addrs []string
+		for i := 1; i <= 40; i++ {
+			addrs = append(addrs, fmt.Sprintf("2001:db8::%x", i))
+		}
+		upstream := &mockdns.Resolver{
+			Zones: map[string]mockdns.Zone{"many.example.": {AAAA: addrs}},
+		}
+		observer := filter.NewFilterObserver(100)
+		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream, nil, observer)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+		r := new(dns.Msg)
+		r.SetQuestion("many.example.", dns.TypeAAAA)
+		m := server.handler.respond(r, dns.MinMsgSize)
+
+		gomega.Expect(m.Truncated).To(gomega.BeTrue())
+		gomega.Expect(m.Answer).NotTo(gomega.BeEmpty())
+		gomega.Expect(len(m.Answer)).To(gomega.BeNumerically("<", len(addrs)))
+		sent := map[string]bool{}
+		for _, rr := range m.Answer {
+			sent[rr.(*dns.AAAA).AAAA.String()] = true
+		}
+		for _, a := range addrs {
+			gomega.Expect(observer.ResolvedTo("many.example", net.ParseIP(a).String())).To(gomega.Equal(sent[net.ParseIP(a).String()]), a)
+		}
 	})
 })

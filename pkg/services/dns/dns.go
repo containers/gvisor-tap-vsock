@@ -45,6 +45,15 @@ type dnsHandler struct {
 }
 
 func (h *dnsHandler) handle(w dns.ResponseWriter, r *dns.Msg, responseMessageSize int) {
+	m := h.respond(r, responseMessageSize)
+	if err := w.WriteMsg(m); err != nil {
+		log.Error(err)
+	}
+}
+
+// respond builds the reply to r, truncated to fit responseMessageSize unless
+// the query advertises its own size with EDNS0.
+func (h *dnsHandler) respond(r *dns.Msg, responseMessageSize int) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetReply(r)
 	m.RecursionAvailable = true
@@ -54,8 +63,38 @@ func (h *dnsHandler) handle(w dns.ResponseWriter, r *dns.Msg, responseMessageSiz
 		responseMessageSize = int(edns0.UDPSize())
 	}
 	m.Truncate(responseMessageSize)
-	if err := w.WriteMsg(m); err != nil {
-		log.Error(err)
+	h.recordAnswers(m)
+	return m
+}
+
+// recordAnswers tells the filter observer which addresses the reply gives
+// for each name, for the SNI check and domain blocks. It reads the final,
+// truncated reply, so only addresses that reach the guest are recorded,
+// from upstream and from local zones alike.
+func (h *dnsHandler) recordAnswers(m *dns.Msg) {
+	if h.observer == nil {
+		return
+	}
+	var names []string
+	ips := map[string][]string{}
+	for _, rr := range m.Answer {
+		var ip net.IP
+		switch rr := rr.(type) {
+		case *dns.A:
+			ip = rr.A
+		case *dns.AAAA:
+			ip = rr.AAAA
+		default:
+			continue
+		}
+		name := strings.ToLower(strings.TrimSuffix(rr.Header().Name, "."))
+		if _, seen := ips[name]; !seen {
+			names = append(names, name)
+		}
+		ips[name] = append(ips[name], ip.String())
+	}
+	for _, name := range names {
+		h.observer.RecordDNSResolution(name, ips[name])
 	}
 }
 
@@ -95,10 +134,11 @@ func (h *dnsHandler) addLocalAnswers(m *dns.Msg, q dns.Question) bool {
 				m.Rcode = dns.RcodeNameError
 				return true
 			}
-			if q.Qtype != dns.TypeA {
-				// Name exists in this zone, but the zone only ever
-				// serves A records. Answer NOERROR/NODATA locally
-				// instead of forwarding to the real upstream resolver.
+			// The zone only ever serves A records, and an IPv6 address has
+			// no A form. Otherwise the name exists, so answer
+			// NOERROR/NODATA locally instead of forwarding to the real
+			// upstream resolver.
+			if q.Qtype != dns.TypeA || matchedIP.To4() == nil {
 				return true
 			}
 			m.Answer = append(m.Answer, &dns.A{
@@ -108,7 +148,7 @@ func (h *dnsHandler) addLocalAnswers(m *dns.Msg, q dns.Question) bool {
 					Class:  dns.ClassINET,
 					Ttl:    0,
 				},
-				A: matchedIP,
+				A: matchedIP.To4(),
 			})
 			return true
 		}
@@ -175,11 +215,8 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
 
 		// Check outbound allowlist before upstream resolution.
 		domain := strings.ToLower(strings.TrimSuffix(q.Name, "."))
-		if len(h.outboundAllow) > 0 || (h.observer != nil && h.observer.HasDynamicAllowlist()) {
-			staticAllowed := len(h.outboundAllow) == 0 || filter.MatchesOutboundAllowlist(domain, h.outboundAllow)
-			dynamicAllowed := h.observer != nil && h.observer.MatchesDynamicAllowlist(domain)
-
-			if !staticAllowed && !dynamicAllowed {
+		if filter.AllowlistActive(h.outboundAllow, h.observer) {
+			if !filter.DomainAllowed(domain, h.outboundAllow, h.observer) {
 				log.Debugf("Blocking DNS query for %q (not in allowlist)", domain)
 				if h.observer != nil {
 					h.observer.RecordDNS(domain, false)
@@ -187,6 +224,11 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
 				m.Rcode = dns.RcodeNameError
 				return
 			}
+		}
+		// Record the policy decision before resolving, so that allowed
+		// queries whose upstream lookup fails are recorded too.
+		if h.observer != nil {
+			h.observer.RecordDNS(domain, true)
 		}
 
 		resolver := h.upstream
@@ -197,14 +239,12 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
 				m.Rcode = h.rcodeForLookupError(q, err)
 				return
 			}
-			var resolvedIPs []string
 			var answered []net.IP
 			for _, ip := range ips {
 				if q.Qtype == dns.TypeA {
 					if ip.IP.To4() == nil {
 						continue
 					}
-					resolvedIPs = append(resolvedIPs, ip.IP.To4().String())
 					answered = append(answered, ip.IP.To4())
 					m.Answer = append(m.Answer, &dns.A{
 						Hdr: dns.RR_Header{
@@ -222,7 +262,6 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
 				if ip.IP.To4() != nil || ip.IP.To16() == nil {
 					continue
 				}
-				resolvedIPs = append(resolvedIPs, ip.IP.To16().String())
 				answered = append(answered, ip.IP.To16())
 				m.Answer = append(m.Answer, &dns.AAAA{
 					Hdr: dns.RR_Header{
@@ -233,9 +272,6 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
 					},
 					AAAA: ip.IP.To16(),
 				})
-			}
-			if h.observer != nil && len(resolvedIPs) > 0 {
-				h.observer.RecordDNSResolution(domain, resolvedIPs)
 			}
 			if h.answerObserver != nil && len(answered) > 0 {
 				h.answerObserver(strings.TrimSuffix(q.Name, "."), answered)
@@ -333,10 +369,6 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
 			// forwarded verbatim to the host's upstream nameservers, since
 			// Go's net.Resolver has no generic query for them.
 			h.addAnswersFromNameservers(m, q)
-		}
-
-		if h.observer != nil {
-			h.observer.RecordDNS(domain, true)
 		}
 	}
 }

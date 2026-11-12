@@ -69,77 +69,88 @@ func TCP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
 	if connectTimeout <= 0 {
 		connectTimeout = defaultTCPConnectTimeout
 	}
-	allowlistActive := len(outboundAllow) > 0
 	var gatewayAddr tcpip.Address
 	if gatewayIP != nil {
 		gatewayAddr = tcpip.AddrFrom4Slice(gatewayIP.To4())
 	}
 
+	// TLS connections are accepted before the forwarder dials out, to read
+	// the ClientHello, so gvisor's in-flight limit stops counting them
+	// early. tlsSetup keeps counting them until the outbound dial is done.
+	tlsSetup := make(chan struct{}, maxInFlight)
+
 	return tcp.NewForwarder(s, 0, maxInFlight, func(r *tcp.ForwarderRequest) {
 		localAddress := r.ID().LocalAddress
+		localPort := r.ID().LocalPort
+
+		// Destinations that are never forwarded are dropped first, before
+		// the embedder's dial filter and the filtering policy.
+		if (!ec2MetadataAccess) && linkLocal().Contains(localAddress) {
+			r.Complete(true)
+			return
+		}
+
+		// Connections are recorded under the address the guest dialed, as
+		// the blocklist uses it; NAT only changes where the forwarder dials.
+		record := func(allowed bool, sni, reason string) {
+			if observer != nil {
+				observer.RecordConnectionDecision("tcp", localAddress.String(), localPort, sni, allowed, reason)
+			}
+		}
+		dialAddress := translate(nat, natLock, localAddress)
 
 		// The embedder's dial filter sees every connection first, so a refusal
 		// resets the guest even where the allowlist would accept the
 		// connection to inspect its TLS ClientHello.
 		if dialFilter != nil {
-			dialAddress := translate(nat, natLock, localAddress)
-			if err := dialFilter(dialRequest("tcp", localAddress, dialAddress, r.ID().LocalPort)); err != nil {
-				log.Debugf("dial filter refused tcp %s:%d: %v", dialAddress, r.ID().LocalPort, err)
-				if observer != nil {
-					observer.RecordConnection("tcp", localAddress.String(), r.ID().LocalPort, "", false)
-				}
+			if err := dialFilter(dialRequest("tcp", localAddress, dialAddress, localPort)); err != nil {
+				log.Debugf("dial filter refused tcp %s:%d: %v", dialAddress, localPort, err)
+				record(false, "", filter.ReasonDialFilter)
 				r.Complete(true)
 				return
 			}
 		}
 
 		// Then the dynamic blocklist.
-		if observer != nil && observer.IsBlocked("tcp", localAddress.String(), r.ID().LocalPort) {
-			log.Debugf("Blocking TCP due to dynamic blocklist: %s:%d", localAddress.String(), r.ID().LocalPort)
-			observer.RecordConnection("tcp", localAddress.String(), r.ID().LocalPort, "", false)
+		if observer != nil && observer.IsBlocked("tcp", localAddress.String(), localPort) {
+			log.Debugf("Blocking TCP due to dynamic blocklist: %s:%d", localAddress.String(), localPort)
+			record(false, "", filter.ReasonBlocklist)
 			r.Complete(true)
 			return
 		}
 
-		action := tcpRoutingAction(localAddress, r.ID().LocalPort,
+		// Evaluated per connection: the dynamic allowlist can change at runtime.
+		allowlistActive := filter.AllowlistActive(outboundAllow, observer)
+		action := tcpRoutingAction(localAddress, localPort,
 			blockAllOutbound, allowlistActive, gatewayAddr)
 		switch action {
 		case tcpBlock:
+			reason := filter.ReasonNotInAllowlist
 			if blockAllOutbound {
+				reason = filter.ReasonBlockAllOutbound
 				log.Debugf("Blocking outbound TCP to %s:%d (blockAllOutbound=true)",
-					localAddress.String(), r.ID().LocalPort)
+					localAddress.String(), localPort)
 			} else {
 				log.Debugf("Blocking outbound TCP to %s:%d (outboundAllow active, non-443 port)",
-					localAddress.String(), r.ID().LocalPort)
+					localAddress.String(), localPort)
 			}
-			if observer != nil {
-				observer.RecordConnection("tcp", localAddress.String(), r.ID().LocalPort, "", false)
-			}
+			record(false, "", reason)
 			r.Complete(true)
 		case tcpTLSAllowlist:
-			handleTLSWithAllowlist(r, nat, natLock, localAddress, outboundAllow, connectTimeout, observer)
+			tlsSetup <- struct{}{}
+			handleTLSWithAllowlist(r, localAddress, dialAddress, outboundAllow, connectTimeout, observer, record, func() { <-tlsSetup })
 		case tcpDirect:
-			handleDirectTCP(r, nat, natLock, localAddress, ec2MetadataAccess, connectTimeout, observer)
+			// Records are policy decisions: an allowed connection is recorded
+			// before the dial, whether or not the dial then succeeds.
+			record(true, "", filter.ReasonAllowed)
+			handleDirectTCP(r, dialAddress, localPort, connectTimeout)
 		}
 	})
 }
 
 // handleDirectTCP is the original forwarding path: dial outbound, then proxy.
-func handleDirectTCP(r *tcp.ForwarderRequest, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, localAddress tcpip.Address, ec2MetadataAccess bool, connectTimeout time.Duration, observer *filter.FilterObserver) {
-	if (!ec2MetadataAccess) && linkLocal().Contains(localAddress) {
-		r.Complete(true)
-		return
-	}
-
-	// Snapshot port before r.Complete — ID() reads r.segment, which Complete nils.
-	localPort := r.ID().LocalPort
-
-	natLock.Lock()
-	if replaced, ok := nat[localAddress]; ok {
-		localAddress = replaced
-	}
-	natLock.Unlock()
-	outbound, err := net.DialTimeout("tcp", net.JoinHostPort(localAddress.String(), fmt.Sprint(localPort)), connectTimeout)
+func handleDirectTCP(r *tcp.ForwarderRequest, dialAddress tcpip.Address, port uint16, connectTimeout time.Duration) {
+	outbound, err := net.DialTimeout("tcp", net.JoinHostPort(dialAddress.String(), fmt.Sprint(port)), connectTimeout)
 	if err != nil {
 		log.Tracef("net.DialTimeout() = %v", err)
 		r.Complete(true)
@@ -159,11 +170,6 @@ func handleDirectTCP(r *tcp.ForwarderRequest, nat map[tcpip.Address]tcpip.Addres
 		return
 	}
 
-	// Record successful connection
-	if observer != nil {
-		observer.RecordConnection("tcp", localAddress.String(), localPort, "", true)
-	}
-
 	remote := tcpproxy.DialProxy{
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 			return outbound, nil
@@ -176,7 +182,19 @@ func handleDirectTCP(r *tcp.ForwarderRequest, nat map[tcpip.Address]tcpip.Addres
 // ClientHello to extract the SNI, checks it against the allowlist, and only
 // then dials the outbound connection. Peeked bytes are replayed via
 // tcpproxy.Conn so the remote server sees the full ClientHello.
-func handleTLSWithAllowlist(r *tcp.ForwarderRequest, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, localAddress tcpip.Address, outboundAllow []*regexp.Regexp, connectTimeout time.Duration, observer *filter.FilterObserver) {
+func handleTLSWithAllowlist(r *tcp.ForwarderRequest, localAddress, dialAddress tcpip.Address, outboundAllow []*regexp.Regexp, connectTimeout time.Duration, observer *filter.FilterObserver, record func(allowed bool, sni, reason string), releaseSetup func()) {
+	// releaseSetup frees this connection's setup slot. It runs once the
+	// outbound dial is done or the connection is refused, before the
+	// established connection is proxied.
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			releaseSetup()
+		}
+	}
+	defer release()
+
 	// Accept the guest TCP connection (complete the 3-way handshake).
 	var wq waiter.Queue
 	ep, tcpErr := r.CreateEndpoint(&wq)
@@ -210,61 +228,36 @@ func handleTLSWithAllowlist(r *tcp.ForwarderRequest, nat map[tcpip.Address]tcpip
 
 	if err != nil {
 		log.Debugf("Blocking TLS to %s: SNI parse error: %v", localAddress.String(), err)
-		if observer != nil {
-			observer.RecordConnection("tcp", localAddress.String(), outboundAllowlistTLSPort, "", false)
-		}
+		record(false, "", filter.ReasonSNIParseError)
 		guestConn.Close()
 		return
 	}
 
-	if !filter.MatchesOutboundAllowlist(sni, outboundAllow) {
+	if !filter.DomainAllowed(sni, outboundAllow, observer) {
 		log.Debugf("Blocking TLS to %s: SNI %q not in allowlist", localAddress.String(), sni)
-		if observer != nil {
-			observer.RecordConnection("tcp", localAddress.String(), outboundAllowlistTLSPort, sni, false)
-		}
+		record(false, sni, filter.ReasonNotInAllowlist)
 		guestConn.Close()
 		return
 	}
 
-	// DNS cross-check: verify the SNI resolves to the destination IP (host default
-	// resolver; may differ from guest DNS). See types.Configuration.OutboundAllow.
-	// This detects SNI spoofing where a client sends an allowed domain but
-	// connects to an unrelated IP.
-	dnsCtx, dnsCancel := context.WithTimeout(context.Background(), sniDNSLookupTimeout)
-	defer dnsCancel()
-	resolvedIPs, dnsErr := net.DefaultResolver.LookupIPAddr(dnsCtx, sni)
-	if dnsErr != nil {
-		log.Debugf("Blocking TLS to %s: SNI %q DNS lookup failed: %v", localAddress.String(), sni, dnsErr)
-		if observer != nil {
-			observer.RecordConnection("tcp", localAddress.String(), outboundAllowlistTLSPort, sni, false)
-		}
-		guestConn.Close()
-		return
-	}
-	if !sniMatchesDestination(localAddress, resolvedIPs) {
-		log.Debugf("Blocking TLS to %s: SNI %q resolves to %v, not %s (possible SNI spoofing)",
-			localAddress.String(), sni, resolvedIPs, localAddress.String())
-		if observer != nil {
-			observer.RecordConnection("tcp", localAddress.String(), outboundAllowlistTLSPort, sni, false)
-		}
+	// DNS cross-check: verify the SNI resolves to the destination IP. This
+	// detects SNI spoofing where a client sends an allowed domain but connects
+	// to an unrelated IP.
+	if err := verifySNIDestination(sni, localAddress, observer, net.DefaultResolver.LookupIPAddr); err != nil {
+		log.Debugf("Blocking TLS to %s: %v", localAddress.String(), err)
+		record(false, sni, filter.ReasonSNIMismatch)
 		guestConn.Close()
 		return
 	}
 
 	log.Debugf("Allowing TLS to %s: SNI %q ALPN %v", localAddress.String(), sni, alpn)
-	if observer != nil {
-		observer.RecordConnection("tcp", localAddress.String(), outboundAllowlistTLSPort, sni, true)
-	}
-
-	// NAT translation.
-	natLock.Lock()
-	if replaced, ok := nat[localAddress]; ok {
-		localAddress = replaced
-	}
-	natLock.Unlock()
+	// Records are policy decisions, recorded before the dial as for direct
+	// connections.
+	record(true, sni, filter.ReasonAllowlistMatch)
 
 	// Dial outbound only after allowlist passes.
-	outbound, err := net.DialTimeout("tcp", net.JoinHostPort(localAddress.String(), strconv.Itoa(int(outboundAllowlistTLSPort))), connectTimeout)
+	outbound, err := net.DialTimeout("tcp", net.JoinHostPort(dialAddress.String(), strconv.Itoa(int(outboundAllowlistTLSPort))), connectTimeout)
+	release()
 	if err != nil {
 		log.Tracef("net.DialTimeout() = %v", err)
 		guestConn.Close()
@@ -287,6 +280,31 @@ func handleTLSWithAllowlist(r *tcp.ForwarderRequest, nat map[tcpip.Address]tcpip
 		},
 	}
 	remote.HandleConn(wrappedConn)
+}
+
+// verifySNIDestination checks that dest is an address sni resolves to. It
+// first consults the answers the embedded DNS server gave the guest: a guest
+// connecting to an address from its own lookup is accepted even when a fresh
+// lookup would return a different set, as happens with CDNs that rotate their
+// answers. When the DNS server has not answered for sni with dest (for
+// example the guest cached an answer from before gvproxy started), it falls
+// back to resolving sni with lookup on the host, whose resolver may differ
+// from the guest's DNS settings.
+func verifySNIDestination(sni string, dest tcpip.Address, observer *filter.FilterObserver, lookup func(ctx context.Context, host string) ([]net.IPAddr, error)) error {
+	if observer != nil && observer.ResolvedTo(sni, dest.String()) {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), sniDNSLookupTimeout)
+	defer cancel()
+	resolvedIPs, err := lookup(ctx, sni)
+	if err != nil {
+		return fmt.Errorf("SNI %q DNS lookup failed: %w", sni, err)
+	}
+	if !sniMatchesDestination(dest, resolvedIPs) {
+		return fmt.Errorf("SNI %q resolves to %v, not %s (possible SNI spoofing)", sni, resolvedIPs, dest.String())
+	}
+	return nil
 }
 
 // sniMatchesDestination checks whether any of the resolved IPs for the SNI
