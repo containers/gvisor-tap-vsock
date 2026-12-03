@@ -78,15 +78,15 @@ func BasicDNSTests(props BasicTestProps) {
 		gomega.Expect(string(out)).To(gomega.ContainSubstring("Address: 52.200.142.250"))
 	})
 
-	ginkgo.It("should resolve CNAME record for docs.crc.dev", func() {
-		out, err := props.SSHExec("nslookup -query=cname docs.crc.dev")
+	ginkgo.It("should resolve CNAME record for www.crc.dev", func() {
+		out, err := props.SSHExec("nslookup -query=cname www.crc.dev")
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-		gomega.Expect(string(out)).To(gomega.ContainSubstring("docs.crc.dev	canonical name = webredir.gandi.net."))
+		gomega.Expect(string(out)).To(gomega.ContainSubstring("www.crc.dev	canonical name = code-ready.github.io."))
 	})
 	ginkgo.It("should resolve MX record for crc.dev", func() {
 		out, err := props.SSHExec("nslookup -query=mx crc.dev")
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-		gomega.Expect(string(out)).To(gomega.ContainSubstring("crc.dev	mail exchanger = 10 spool.mail.gandi.net."))
+		gomega.Expect(string(out)).To(gomega.ContainSubstring("crc.dev	mail exchanger = 0 ."))
 	})
 
 	ginkgo.It("should resolve NS record for wikipedia.org", func() {
@@ -94,10 +94,10 @@ func BasicDNSTests(props BasicTestProps) {
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 		gomega.Expect(string(out)).To(gomega.ContainSubstring("wikipedia.org	nameserver = ns0.wikimedia.org."))
 	})
-	ginkgo.It("should resolve IMAPS SRV record for crc.dev", func() {
-		out, err := props.SSHExec("nslookup -query=srv _imaps._tcp.crc.dev")
+	ginkgo.It("should resolve SRV record for _srv.dns-test.crc.dev", func() {
+		out, err := props.SSHExec("nslookup -query=srv _srv.dns-test.crc.dev")
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-		gomega.Expect(string(out)).To(gomega.ContainSubstring(`_imaps._tcp.crc.dev	service = 0 1 993 mail.gandi.net.`))
+		gomega.Expect(string(out)).To(gomega.ContainSubstring(`_srv.dns-test.crc.dev	service = 10 10 1234 crc.dev.`))
 	})
 	ginkgo.It("should resolve TXT for crc.dev", func() {
 		out, err := props.SSHExec("nslookup -query=txt crc.dev")
