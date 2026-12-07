@@ -58,6 +58,10 @@ func main() {
 		log.Fatal("-persist requires a non-empty interface name without allocation templates")
 	}
 
+	if tapPersist && len(iface) > 15 {
+		log.Fatal("-persist requires an interface name of at most 15 bytes")
+	}
+
 	expected := strings.Split(stopIfIfaceExist, ",")
 	links, err := netlink.LinkList()
 	if err != nil {
