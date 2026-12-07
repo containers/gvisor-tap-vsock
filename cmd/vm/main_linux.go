@@ -54,6 +54,10 @@ func main() {
 		os.Exit(0)
 	}
 
+	if tapPersist && iface == "" {
+		log.Fatal("-persist requires a non-empty interface name")
+	}
+
 	expected := strings.Split(stopIfIfaceExist, ",")
 	links, err := netlink.LinkList()
 	if err != nil {
