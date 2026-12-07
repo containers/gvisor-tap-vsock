@@ -54,8 +54,8 @@ func main() {
 		os.Exit(0)
 	}
 
-	if tapPersist && iface == "" {
-		log.Fatal("-persist requires a non-empty interface name")
+	if tapPersist && (iface == "" || strings.Contains(iface, "%")) {
+		log.Fatal("-persist requires a non-empty interface name without allocation templates")
 	}
 
 	expected := strings.Split(stopIfIfaceExist, ",")
