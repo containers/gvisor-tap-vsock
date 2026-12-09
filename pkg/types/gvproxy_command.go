@@ -6,11 +6,22 @@ import (
 )
 
 type GvproxyCommand struct {
+	// Path to a YAML configuration file passed with -config. Settings that
+	// have no command line flag, such as stack.dns zones or
+	// stack.dhcpStaticLeases, can only be set this way. The other fields are
+	// still passed as flags and override the file. With a config file,
+	// gvproxy doesn't apply its built-in defaults (SSH port forward, DHCP
+	// static lease, internal DNS zones): the file must provide them, and
+	// SSHPort is not passed since gvproxy ignores -ssh-port in this mode.
+	ConfigFile string
+
 	// Print packets on stderr
 	Debug bool
 
 	// Length of packet
 	// Larger packets means less packets to exchange for the same amount of data (and less protocol overhead)
+	// When non-zero, overrides stack.mtu from ConfigFile. Zero leaves gvproxy's
+	// value in effect (the config file's, or 1500).
 	MTU int
 
 	// Values passed in by forward-xxx flags in commandline (forward-xxx:info)
@@ -180,6 +191,11 @@ func (c *GvproxyCommand) servicesEndpointsToCmdline() []string {
 func (c *GvproxyCommand) ToCmdline() []string {
 	args := []string{}
 
+	// config
+	if c.ConfigFile != "" {
+		args = append(args, "-config", c.ConfigFile)
+	}
+
 	// listen (endpoints)
 	args = append(args, c.endpointsToCmdline()...)
 
@@ -191,10 +207,14 @@ func (c *GvproxyCommand) ToCmdline() []string {
 	}
 
 	// mtu
-	args = append(args, "-mtu", strconv.Itoa(c.MTU))
+	if c.MTU != 0 {
+		args = append(args, "-mtu", strconv.Itoa(c.MTU))
+	}
 
-	// ssh-port
-	args = append(args, "-ssh-port", strconv.Itoa(c.SSHPort))
+	// ssh-port, which gvproxy ignores when a config file is used
+	if c.ConfigFile == "" {
+		args = append(args, "-ssh-port", strconv.Itoa(c.SSHPort))
+	}
 
 	// sockets
 	args = append(args, c.socketsToCmdline()...)
