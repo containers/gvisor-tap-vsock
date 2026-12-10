@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -412,7 +413,59 @@ func (s *Server) Mux() http.Handler {
 		}
 
 		if err := s.addZone(req); err != nil {
+			if errors.Is(err, errProtectedZone) {
+				http.Error(w, err.Error(), http.StatusForbidden)
+			} else {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mux.HandleFunc("/remove", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "post only", http.StatusBadRequest)
+			return
+		}
+		var req types.Zone
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := s.removeZone(req.Name); err != nil {
+			switch {
+			case errors.Is(err, errZoneNotFound):
+				http.Error(w, err.Error(), http.StatusNotFound)
+			case errors.Is(err, errProtectedZone):
+				http.Error(w, err.Error(), http.StatusForbidden)
+			default:
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mux.HandleFunc("/remove/record", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "post only", http.StatusBadRequest)
+			return
+		}
+		var req types.Zone
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := s.removeRecord(req); err != nil {
+			switch {
+			case errors.Is(err, errRecordNotFound), errors.Is(err, errZoneNotFound):
+				http.Error(w, err.Error(), http.StatusNotFound)
+			case errors.Is(err, errProtectedZone):
+				http.Error(w, err.Error(), http.StatusForbidden)
+			default:
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			}
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -470,7 +523,7 @@ func (s *Server) addZone(req types.Zone) error {
 	for i, zone := range s.handler.zones {
 		if strings.EqualFold(zone.Name, req.Name) {
 			if zone.Protected {
-				return fmt.Errorf("cannot modify protected zone: %s", req.Name)
+				return fmt.Errorf("%w: %s", errProtectedZone, req.Name)
 			}
 			req.Records = append(req.Records, zone.Records...)
 			req.Protected = zone.Protected
@@ -483,4 +536,92 @@ func (s *Server) addZone(req types.Zone) error {
 	req.Protected = false
 	s.handler.zones = append(s.handler.zones, req)
 	return nil
+}
+
+var errRecordNotFound = fmt.Errorf("record not found")
+var errZoneNotFound = fmt.Errorf("zone not found")
+var errProtectedZone = fmt.Errorf("cannot modify protected zone")
+
+func (s *Server) removeZone(name string) error {
+	if name == "" {
+		return fmt.Errorf("name is required")
+	}
+
+	s.handler.zonesLock.Lock()
+	defer s.handler.zonesLock.Unlock()
+	for i, zone := range s.handler.zones {
+		if strings.EqualFold(zone.Name, name) {
+			if zone.Protected {
+				return fmt.Errorf("%w: %s", errProtectedZone, name)
+			}
+			s.handler.zones = slices.Delete(s.handler.zones, i, i+1)
+			return nil
+		}
+	}
+	return errZoneNotFound
+}
+
+// recordMatches returns true if r matches the target (by Name and IP when provided).
+func recordMatches(r, target types.Record) bool {
+	if !strings.EqualFold(r.Name, target.Name) {
+		return false
+	}
+	if len(target.IP) != 0 && !r.IP.Equal(target.IP) {
+		return false
+	}
+	return true
+}
+
+// removeRecord validates the request, removes from the zone any record matching one of req.Records,
+// and returns an error for validation or not-found. req.Name is the zone name.
+// All specified records must exist; if any record is not found, none are removed.
+func (s *Server) removeRecord(req types.Zone) error {
+	if req.Name == "" {
+		return fmt.Errorf("name is required")
+	}
+	if len(req.Records) == 0 {
+		return fmt.Errorf("at least one record is required")
+	}
+	for _, target := range req.Records {
+		if target.Name == "" {
+			return fmt.Errorf("record name is required")
+		}
+	}
+	s.handler.zonesLock.Lock()
+	defer s.handler.zonesLock.Unlock()
+	for i, zone := range s.handler.zones {
+		if !strings.EqualFold(zone.Name, req.Name) {
+			continue
+		}
+		if zone.Protected {
+			return fmt.Errorf("%w: %s", errProtectedZone, req.Name)
+		}
+		// First pass: validate all target records exist before deleting any
+		var notFound []string
+		for _, target := range req.Records {
+			found := false
+			for _, r := range zone.Records {
+				if recordMatches(r, target) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				notFound = append(notFound, target.Name)
+			}
+		}
+		if len(notFound) > 0 {
+			return fmt.Errorf("%w: %s", errRecordNotFound, strings.Join(notFound, ", "))
+		}
+		// Second pass: all records exist, safe to delete them
+		z := s.handler.zones[i]
+		for _, target := range req.Records {
+			z.Records = slices.DeleteFunc(z.Records, func(r types.Record) bool {
+				return recordMatches(r, target)
+			})
+		}
+		s.handler.zones[i] = z
+		return nil
+	}
+	return errZoneNotFound
 }
