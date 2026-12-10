@@ -33,6 +33,7 @@ var (
 	debug            bool
 	mtu              int
 	tapPreexists     bool
+	tapPersist       bool
 )
 
 func main() {
@@ -45,11 +46,20 @@ func main() {
 	flag.BoolVar(&debug, "debug", false, "debug")
 	flag.IntVar(&mtu, "mtu", 4000, "mtu")
 	flag.BoolVar(&tapPreexists, "preexisting", false, "use preexisting/preconfigured TAP interface")
+	flag.BoolVar(&tapPersist, "persist", false, "keep TAP interface after connection closure")
 	flag.Parse()
 
 	if version.ShowVersion() {
 		fmt.Println(version.String())
 		os.Exit(0)
+	}
+
+	if tapPersist && (iface == "" || strings.Contains(iface, "%")) {
+		log.Fatal("-persist requires a non-empty interface name without allocation templates")
+	}
+
+	if tapPersist && len(iface) > 15 {
+		log.Fatal("-persist requires an interface name of at most 15 bytes")
 	}
 
 	expected := strings.Split(stopIfIfaceExist, ",")
@@ -94,7 +104,8 @@ func run() error {
 	tap, err := water.New(water.Config{
 		DeviceType: water.TAP,
 		PlatformSpecificParams: water.PlatformSpecificParams{
-			Name: iface,
+			Name:    iface,
+			Persist: tapPersist,
 		},
 	})
 	if err != nil {
