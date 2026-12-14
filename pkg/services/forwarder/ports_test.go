@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	log "github.com/sirupsen/logrus"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -105,7 +107,46 @@ var _ = ginkgo.Describe("source IP propagation", func() {
 	})
 })
 
+// logCapture is a logrus hook which records warnings and errors.
+type logCapture struct {
+	mu      sync.Mutex
+	entries []string
+}
+
+func (c *logCapture) Levels() []log.Level {
+	return []log.Level{log.PanicLevel, log.FatalLevel, log.ErrorLevel, log.WarnLevel}
+}
+
+func (c *logCapture) Fire(e *log.Entry) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = append(c.entries, e.Level.String()+": "+e.Message)
+	return nil
+}
+
+func (c *logCapture) Entries() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.entries...)
+}
+
 var _ = ginkgo.Describe("port forwarding", func() {
+	ginkgo.It("should not log an error when a TCP forward is unexposed", func() {
+		capture := &logCapture{}
+		logger := log.StandardLogger()
+		oldHooks := logger.ReplaceHooks(make(log.LevelHooks))
+		defer logger.ReplaceHooks(oldHooks)
+		logger.AddHook(capture)
+
+		listenAddr := freeHostAddr("tcp", net.ParseIP("127.0.0.1"))
+		fw := NewPortsForwarder(newTestStack())
+		gomega.Expect(fw.Expose(types.TCP, listenAddr, "10.0.2.100:8080")).Should(gomega.Succeed())
+		gomega.Expect(fw.Unexpose(types.TCP, listenAddr)).Should(gomega.Succeed())
+
+		// The proxy goroutine logs asynchronously once its listener is closed.
+		gomega.Consistently(capture.Entries).WithTimeout(500 * time.Millisecond).Should(gomega.BeEmpty())
+	})
+
 	ginkgo.It("should preserve the client source IP for TCP", func() {
 		ip := hostIP()
 		if ip == nil {

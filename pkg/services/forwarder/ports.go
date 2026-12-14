@@ -67,6 +67,15 @@ func NewPortsForwarder(s *stack.Stack) *PortsForwarder {
 	}
 }
 
+// waitProxy waits for p to stop and logs the error which stopped it.
+// net.ErrClosed is ignored: it is expected once `Proxy.Close()` has been called
+// by Unexpose or at exit, e.g. `accept tcp 127.0.0.1:2222: use of closed network connection`.
+func waitProxy(p *tcpproxy.Proxy) {
+	if err := p.Wait(); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Error(err)
+	}
+}
+
 func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote string) error {
 	f.proxiesLock.Lock()
 	defer f.proxiesLock.Unlock()
@@ -179,16 +188,7 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote 
 		if err := p.Start(); err != nil {
 			return err
 		}
-		go func() {
-			if err := p.Wait(); err != nil {
-				// ignore "connection closed" errors as when calling `Proxy.Close()` at exit,
-				// it’s expected that we get:
-				// `accept unix /some/path: use of closed network connection`
-				if !errors.Is(err, net.ErrClosed) {
-					log.Error(err)
-				}
-			}
-		}()
+		go waitProxy(&p)
 		f.proxies[key(protocol, local)] = proxy{
 			Protocol: string(protocol),
 			Local:    local,
@@ -253,11 +253,7 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote 
 		if err := p.Start(); err != nil {
 			return err
 		}
-		go func() {
-			if err := p.Wait(); err != nil {
-				log.Error(err)
-			}
-		}()
+		go waitProxy(&p)
 		f.proxies[key(protocol, local)] = proxy{
 			Protocol:   "tcp",
 			Local:      local,
