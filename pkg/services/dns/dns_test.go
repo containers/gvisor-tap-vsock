@@ -1,10 +1,14 @@
 package dns
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"testing"
 	"time"
@@ -199,6 +203,377 @@ var _ = ginkgo.Describe("dns add test", func() {
 				},
 			},
 		}))
+	})
+
+	var _ = ginkgo.Describe("dns remove test", func() {
+		ginkgo.It("should remove zone by name and remove records and defaultIP", func() {
+			zone := types.Zone{
+				Name:      "internal.",
+				DefaultIP: net.ParseIP("192.168.0.1"),
+				Records: []types.Record{{
+					Name: "host",
+					IP:   net.ParseIP("192.168.0.2"),
+				}},
+			}
+			server, _ = New(nil, nil, []types.Zone{zone})
+			gomega.Expect(server.removeZone("INTERNAL.")).To(gomega.Succeed())
+			gomega.Expect(server.handler.zones).To(gomega.BeEmpty())
+		})
+
+		ginkgo.It("removeZone returns false when zone does not exist", func() {
+			server, _ = New(nil, nil, []types.Zone{{
+				Name:      "internal.",
+				DefaultIP: net.ParseIP("192.168.0.1"),
+			}})
+			err := server.removeZone("other.")
+			gomega.Expect(err).To(gomega.MatchError("zone not found"))
+			gomega.Expect(server.handler.zones).To(gomega.HaveLen(1))
+			gomega.Expect(server.handler.zones[0].Name).To(gomega.Equal("internal."))
+		})
+
+		ginkgo.It("should not affect other zones when removing one", func() {
+			zone1 := types.Zone{Name: "first.", DefaultIP: net.ParseIP("192.168.0.1")}
+			zone2 := types.Zone{Name: "second.", DefaultIP: net.ParseIP("192.168.0.2")}
+			zone3 := types.Zone{Name: "third.", DefaultIP: net.ParseIP("192.168.0.3")}
+			server, _ = New(nil, nil, []types.Zone{zone1, zone2, zone3})
+			gomega.Expect(server.removeZone("second.")).To(gomega.Succeed())
+			gomega.Expect(server.handler.zones).To(gomega.Equal([]types.Zone{zone1, zone3}))
+		})
+
+		ginkgo.It("removeZone returns false when zones are empty", func() {
+			server, _ = New(nil, nil, []types.Zone{})
+			err := server.removeZone("internal.")
+			gomega.Expect(err).To(gomega.MatchError("zone not found"))
+		})
+
+		ginkgo.It("removeZone should reject removing protected zone", func() {
+			protectedZone := types.Zone{
+				Name:      "system.internal.",
+				Protected: true,
+				DefaultIP: net.ParseIP("192.168.0.1"),
+			}
+			server, _ = New(nil, nil, []types.Zone{protectedZone})
+			err := server.removeZone("system.internal.")
+			gomega.Expect(err).To(gomega.HaveOccurred())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("cannot modify protected zone"))
+			gomega.Expect(server.handler.zones).To(gomega.HaveLen(1))
+		})
+	})
+
+	var _ = ginkgo.Describe("dns Mux /remove handler", func() {
+		ginkgo.It("POST /remove with name removes zone and returns 200", func() {
+			zone := types.Zone{
+				Name:      "dynamic.internal.",
+				DefaultIP: net.ParseIP("192.168.0.1"),
+				Records:   []types.Record{{Name: "host", IP: net.ParseIP("192.168.0.2")}},
+			}
+			server, _ = New(nil, nil, []types.Zone{zone})
+			body, _ := json.Marshal(types.Zone{Name: "dynamic.internal."})
+			req := httptest.NewRequest(http.MethodPost, "/remove", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusOK))
+			gomega.Expect(server.handler.zones).To(gomega.BeEmpty())
+		})
+
+		ginkgo.It("POST /remove with non-existent zone returns 404", func() {
+			server, _ = New(nil, nil, []types.Zone{{
+				Name:      "internal.",
+				DefaultIP: net.ParseIP("192.168.0.1"),
+			}})
+			body, _ := json.Marshal(types.Zone{Name: "other."})
+			req := httptest.NewRequest(http.MethodPost, "/remove", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusNotFound))
+			gomega.Expect(server.handler.zones).To(gomega.HaveLen(1))
+		})
+
+		ginkgo.It("POST /remove with empty name returns 400", func() {
+			server, _ = New(nil, nil, []types.Zone{})
+			body, _ := json.Marshal(types.Zone{Name: ""})
+			req := httptest.NewRequest(http.MethodPost, "/remove", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusBadRequest))
+		})
+
+		ginkgo.It("POST /remove with protected zone returns 403", func() {
+			protectedZone := types.Zone{
+				Name:      "system.internal.",
+				Protected: true,
+				DefaultIP: net.ParseIP("192.168.0.1"),
+			}
+			server, _ = New(nil, nil, []types.Zone{protectedZone})
+			body, _ := json.Marshal(types.Zone{Name: "system.internal."})
+			req := httptest.NewRequest(http.MethodPost, "/remove", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusForbidden))
+			gomega.Expect(rec.Body.String()).To(gomega.ContainSubstring("cannot modify protected zone"))
+			gomega.Expect(server.handler.zones).To(gomega.HaveLen(1))
+		})
+
+		ginkgo.It("GET /remove returns 400", func() {
+			server, _ = New(nil, nil, []types.Zone{})
+			req := httptest.NewRequest(http.MethodGet, "/remove", nil)
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusBadRequest))
+		})
+	})
+
+	var _ = ginkgo.Describe("dns removeRecord test", func() {
+		ginkgo.It("should remove matching record from zone by name and IP", func() {
+			zone := types.Zone{
+				Name: "internal.",
+				Records: []types.Record{
+					{Name: "host1", IP: net.ParseIP("192.168.0.2")},
+					{Name: "host2", IP: net.ParseIP("192.168.0.3")},
+				},
+			}
+			server, _ = New(nil, nil, []types.Zone{zone})
+			err := server.removeRecord(types.Zone{Name: "INTERNAL.", Records: []types.Record{{Name: "HOST1", IP: net.ParseIP("192.168.0.2")}}})
+			gomega.Expect(err).To(gomega.BeNil())
+			gomega.Expect(server.handler.zones).To(gomega.Equal([]types.Zone{{
+				Name: "internal.",
+				Records: []types.Record{
+					{Name: "host2", IP: net.ParseIP("192.168.0.3")},
+				},
+			}}))
+		})
+
+		ginkgo.It("should remove all records matching record name when IP not specified", func() {
+			zone := types.Zone{
+				Name: "internal.",
+				Records: []types.Record{
+					{Name: "host", IP: net.ParseIP("192.168.0.2")},
+					{Name: "host", IP: net.ParseIP("192.168.0.3")},
+					{Name: "other", IP: net.ParseIP("192.168.0.4")},
+				},
+			}
+			server, _ = New(nil, nil, []types.Zone{zone})
+			err := server.removeRecord(types.Zone{Name: "internal.", Records: []types.Record{{Name: "host"}}})
+			gomega.Expect(err).To(gomega.BeNil())
+			gomega.Expect(server.handler.zones[0].Records).To(gomega.Equal([]types.Record{
+				{Name: "other", IP: net.ParseIP("192.168.0.4")},
+			}))
+		})
+
+		ginkgo.It("should remove multiple records in a single call", func() {
+			zone := types.Zone{
+				Name: "internal.",
+				Records: []types.Record{
+					{Name: "host1", IP: net.ParseIP("192.168.0.2")},
+					{Name: "host2", IP: net.ParseIP("192.168.0.3")},
+					{Name: "host3", IP: net.ParseIP("192.168.0.4")},
+				},
+			}
+			server, _ = New(nil, nil, []types.Zone{zone})
+			err := server.removeRecord(types.Zone{Name: "internal.", Records: []types.Record{
+				{Name: "host1", IP: net.ParseIP("192.168.0.2")},
+				{Name: "host3", IP: net.ParseIP("192.168.0.4")},
+			}})
+			gomega.Expect(err).To(gomega.BeNil())
+			gomega.Expect(server.handler.zones[0].Records).To(gomega.Equal([]types.Record{
+				{Name: "host2", IP: net.ParseIP("192.168.0.3")},
+			}))
+		})
+
+		ginkgo.It("removeRecord returns error when zone does not exist", func() {
+			server, _ = New(nil, nil, []types.Zone{{
+				Name:    "internal.",
+				Records: []types.Record{{Name: "host", IP: net.ParseIP("192.168.0.2")}},
+			}})
+			err := server.removeRecord(types.Zone{Name: "other.", Records: []types.Record{{Name: "host", IP: net.ParseIP("192.168.0.2")}}})
+			gomega.Expect(err).To(gomega.MatchError("zone not found"))
+			gomega.Expect(server.handler.zones[0].Records).To(gomega.HaveLen(1))
+		})
+
+		ginkgo.It("removeRecord returns error when no record matches", func() {
+			zone := types.Zone{
+				Name:    "internal.",
+				Records: []types.Record{{Name: "host", IP: net.ParseIP("192.168.0.2")}},
+			}
+			server, _ = New(nil, nil, []types.Zone{zone})
+			err := server.removeRecord(types.Zone{Name: "internal.", Records: []types.Record{{Name: "host", IP: net.ParseIP("192.168.0.99")}}})
+			gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("record not found")))
+			gomega.Expect(server.handler.zones[0].Records).To(gomega.HaveLen(1))
+		})
+
+		ginkgo.It("removeRecord returns error when zone name is empty", func() {
+			server, _ = New(nil, nil, []types.Zone{})
+			err := server.removeRecord(types.Zone{Name: "", Records: []types.Record{{Name: "host"}}})
+			gomega.Expect(err).To(gomega.MatchError("name is required"))
+		})
+
+		ginkgo.It("removeRecord returns error when no records are given", func() {
+			server, _ = New(nil, nil, []types.Zone{{Name: "internal.", Records: nil}})
+			err := server.removeRecord(types.Zone{Name: "internal."})
+			gomega.Expect(err).To(gomega.MatchError("at least one record is required"))
+		})
+
+		ginkgo.It("removeRecord returns error when record name is empty", func() {
+			server, _ = New(nil, nil, []types.Zone{{Name: "internal.", Records: nil}})
+			err := server.removeRecord(types.Zone{Name: "internal.", Records: []types.Record{{Name: ""}}})
+			gomega.Expect(err).To(gomega.MatchError("record name is required"))
+		})
+
+		ginkgo.It("removeRecord should not remove any records when some don't exist (atomic)", func() {
+			zone := types.Zone{
+				Name: "internal.",
+				Records: []types.Record{
+					{Name: "host1", IP: net.ParseIP("192.168.0.2")},
+					{Name: "host2", IP: net.ParseIP("192.168.0.3")},
+					{Name: "host3", IP: net.ParseIP("192.168.0.4")},
+				},
+			}
+			server, _ = New(nil, nil, []types.Zone{zone})
+			// Try to remove host1 (exists) and host99 (doesn't exist)
+			err := server.removeRecord(types.Zone{Name: "internal.", Records: []types.Record{
+				{Name: "host1", IP: net.ParseIP("192.168.0.2")},
+				{Name: "host99", IP: net.ParseIP("192.168.0.99")},
+			}})
+			// Should error
+			gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("record not found")))
+			gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("host99")))
+			// host1 should NOT have been removed (all-or-nothing)
+			gomega.Expect(server.handler.zones[0].Records).To(gomega.HaveLen(3))
+			gomega.Expect(server.handler.zones[0].Records).To(gomega.Equal([]types.Record{
+				{Name: "host1", IP: net.ParseIP("192.168.0.2")},
+				{Name: "host2", IP: net.ParseIP("192.168.0.3")},
+				{Name: "host3", IP: net.ParseIP("192.168.0.4")},
+			}))
+		})
+
+		ginkgo.It("removeRecord should reject removing records from protected zone", func() {
+			protectedZone := types.Zone{
+				Name:      "system.internal.",
+				Protected: true,
+				Records: []types.Record{
+					{Name: "host1", IP: net.ParseIP("192.168.0.2")},
+					{Name: "host2", IP: net.ParseIP("192.168.0.3")},
+				},
+			}
+			server, _ = New(nil, nil, []types.Zone{protectedZone})
+			err := server.removeRecord(types.Zone{Name: "system.internal.", Records: []types.Record{{Name: "host1", IP: net.ParseIP("192.168.0.2")}}})
+			gomega.Expect(err).To(gomega.HaveOccurred())
+			gomega.Expect(err.Error()).To(gomega.ContainSubstring("cannot modify protected zone"))
+			gomega.Expect(server.handler.zones[0].Records).To(gomega.HaveLen(2))
+		})
+	})
+
+	var _ = ginkgo.Describe("dns Mux /remove/record handler", func() {
+		ginkgo.It("POST /remove/record with name and record removes record and returns 200", func() {
+			zone := types.Zone{
+				Name: "internal.",
+				Records: []types.Record{
+					{Name: "host", IP: net.ParseIP("192.168.0.2")},
+					{Name: "gateway", IP: net.ParseIP("192.168.0.1")},
+				},
+			}
+			server, _ = New(nil, nil, []types.Zone{zone})
+			body, _ := json.Marshal(types.Zone{
+				Name:    "internal.",
+				Records: []types.Record{{Name: "host", IP: net.ParseIP("192.168.0.2")}},
+			})
+			req := httptest.NewRequest(http.MethodPost, "/remove/record", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusOK))
+			gomega.Expect(server.handler.zones[0].Records).To(gomega.Equal([]types.Record{
+				{Name: "gateway", IP: net.ParseIP("192.168.0.1")},
+			}))
+		})
+
+		ginkgo.It("POST /remove/record with non-existent zone returns 404", func() {
+			server, _ = New(nil, nil, []types.Zone{{
+				Name:    "internal.",
+				Records: []types.Record{{Name: "host", IP: net.ParseIP("192.168.0.2")}},
+			}})
+			body, _ := json.Marshal(types.Zone{
+				Name:    "other.",
+				Records: []types.Record{{Name: "host", IP: net.ParseIP("192.168.0.2")}},
+			})
+			req := httptest.NewRequest(http.MethodPost, "/remove/record", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusNotFound))
+			gomega.Expect(rec.Body.String()).To(gomega.ContainSubstring("zone not found"))
+		})
+
+		ginkgo.It("POST /remove/record with non-existent record returns 404", func() {
+			server, _ = New(nil, nil, []types.Zone{{
+				Name:    "internal.",
+				Records: []types.Record{{Name: "host", IP: net.ParseIP("192.168.0.2")}},
+			}})
+			body, _ := json.Marshal(types.Zone{
+				Name:    "internal.",
+				Records: []types.Record{{Name: "missing", IP: net.ParseIP("192.168.0.99")}},
+			})
+			req := httptest.NewRequest(http.MethodPost, "/remove/record", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusNotFound))
+			gomega.Expect(rec.Body.String()).To(gomega.ContainSubstring("record not found"))
+		})
+
+		ginkgo.It("POST /remove/record with empty zone name returns 400", func() {
+			server, _ = New(nil, nil, []types.Zone{})
+			body, _ := json.Marshal(types.Zone{Name: "", Records: []types.Record{{Name: "host"}}})
+			req := httptest.NewRequest(http.MethodPost, "/remove/record", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusBadRequest))
+		})
+
+		ginkgo.It("POST /remove/record with empty record name returns 400", func() {
+			server, _ = New(nil, nil, []types.Zone{})
+			body, _ := json.Marshal(types.Zone{Name: "internal.", Records: []types.Record{{Name: ""}}})
+			req := httptest.NewRequest(http.MethodPost, "/remove/record", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusBadRequest))
+		})
+
+		ginkgo.It("POST /remove/record with protected zone returns 403", func() {
+			protectedZone := types.Zone{
+				Name:      "system.internal.",
+				Protected: true,
+				Records: []types.Record{
+					{Name: "host", IP: net.ParseIP("192.168.0.2")},
+				},
+			}
+			server, _ = New(nil, nil, []types.Zone{protectedZone})
+			body, _ := json.Marshal(types.Zone{
+				Name:    "system.internal.",
+				Records: []types.Record{{Name: "host", IP: net.ParseIP("192.168.0.2")}},
+			})
+			req := httptest.NewRequest(http.MethodPost, "/remove/record", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusForbidden))
+			gomega.Expect(rec.Body.String()).To(gomega.ContainSubstring("cannot modify protected zone"))
+			gomega.Expect(server.handler.zones[0].Records).To(gomega.HaveLen(1))
+		})
+
+		ginkgo.It("GET /remove/record returns 400", func() {
+			server, _ = New(nil, nil, []types.Zone{})
+			req := httptest.NewRequest(http.MethodGet, "/remove/record", nil)
+			rec := httptest.NewRecorder()
+			server.Mux().ServeHTTP(rec, req)
+			gomega.Expect(rec.Code).To(gomega.Equal(http.StatusBadRequest))
+		})
 	})
 
 	ginkgo.It("Should pass DNS requests to default system DNS server", func() {
