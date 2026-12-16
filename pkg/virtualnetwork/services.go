@@ -23,18 +23,10 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
-func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool, portsForwarder *forwarder.PortsForwarder) (http.Handler, error) {
+func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool, portsForwarder *forwarder.PortsForwarder, outboundAllow []*regexp.Regexp) (http.Handler, error) {
 	var natLock sync.Mutex
 	translation := parseNATTable(configuration)
 
-	var outboundAllow []*regexp.Regexp
-	for _, pattern := range configuration.OutboundAllow {
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			return nil, fmt.Errorf("invalid outboundAllow pattern %q: %w", pattern, err)
-		}
-		outboundAllow = append(outboundAllow, re)
-	}
 	gatewayIP := net.ParseIP(configuration.GatewayIP)
 
 	tcpForwarder := forwarder.TCP(s, translation, &natLock, configuration.Ec2MetadataAccess,
@@ -61,6 +53,18 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
 	mux.Handle("/dhcp/", http.StripPrefix("/dhcp", dhcpMux))
 	mux.Handle("/dns/", http.StripPrefix("/dns", dnsMux))
 	return mux, nil
+}
+
+func compileOutboundAllow(patterns []string) ([]*regexp.Regexp, error) {
+	var outboundAllow []*regexp.Regexp
+	for _, pattern := range patterns {
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("invalid outboundAllow pattern %q: %w", pattern, err)
+		}
+		outboundAllow = append(outboundAllow, re)
+	}
+	return outboundAllow, nil
 }
 
 func parseNATTable(configuration *types.Configuration) map[tcpip.Address]tcpip.Address {

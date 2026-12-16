@@ -42,6 +42,13 @@ func (n *VirtualNetwork) SetAPIToken(token string) {
 }
 
 func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+	// Validate the policy before anything with a side effect, such as replacing
+	// the capture file or listening on the forwarded ports.
+	outboundAllow, err := compileOutboundAllow(configuration.OutboundAllow)
+	if err != nil {
+		return nil, err
+	}
+
 	var endpoint stack.LinkEndpoint
 
 	ipPool, err := tap.NewIPPool(configuration.Subnet)
@@ -91,7 +98,7 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot create ports forwarder: %w", err)
 	}
-	mux, err := addServices(configuration, stack, ipPool, portsForwarder)
+	mux, err := addServices(configuration, stack, ipPool, portsForwarder, outboundAllow)
 	if err != nil {
 		return nil, fmt.Errorf("cannot add network services: %w", err)
 	}
