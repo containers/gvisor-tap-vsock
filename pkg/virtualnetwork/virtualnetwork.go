@@ -27,7 +27,6 @@ type VirtualNetwork struct {
 	configuration  *types.Configuration
 	stack          *stack.Stack
 	networkSwitch  *tap.Switch
-	ipPool         *tap.IPPool
 	portsForwarder *forwarder.PortsForwarder
 	dnsServer      *dns.Server
 	dhcpServer     *dhcp.Server
@@ -97,7 +96,6 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
 		configuration:  configuration,
 		stack:          stack,
 		networkSwitch:  networkSwitch,
-		ipPool:         ipPool,
 		portsForwarder: portsForwarder,
 		dnsServer:      dnsServer,
 		dhcpServer:     dhcpServer,
