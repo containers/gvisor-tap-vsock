@@ -36,6 +36,11 @@ const (
 	// This prevents an attacker from forcing huge Peek calls via a
 	// crafted 3-byte length field (which could encode up to 16 MB).
 	maxClientHelloLen = 65536
+	// maxClientHelloWireLen is the maximum accepted size of a ClientHello with
+	// its TLS record headers, which must all fit in the reader given to PeekSNI.
+	// It lets a message of maximum size use up to 64 records. A smaller message
+	// may use more of them, within the same total.
+	maxClientHelloWireLen = handshakeHeaderLen + maxClientHelloLen + 64*tlsRecordHeaderLen
 
 	// TLS extension types
 	extServerName           = 0x0000

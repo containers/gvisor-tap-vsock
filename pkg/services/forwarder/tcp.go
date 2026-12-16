@@ -23,12 +23,6 @@ const (
 	sniDNSLookupTimeout = 3 * time.Second
 	clientHelloTimeout  = 5 * time.Second
 
-	// clientHelloBufferSize is large enough to hold a multi-fragment ClientHello.
-	// A maxClientHelloLen (65536) body + 4-byte handshake header = 65540
-	// payload bytes, spanning up to 5 TLS records (each <=16384 payload
-	// + 5-byte header). Total: 65540 + 5*5 headers = 65565 bytes.
-	clientHelloBufferSize = maxClientHelloLen + handshakeHeaderLen + 5*tlsRecordHeaderLen
-
 	defaultTCPMaxInFlight    = 128
 	defaultTCPConnectTimeout = 30 * time.Second
 )
@@ -211,7 +205,7 @@ func (h *tcpHandler) dialAllowedTLS(guestConn net.Conn, dest tcpip.Address) (net
 		return nil, nil, fmt.Errorf("cannot set read deadline: %w", err)
 	}
 
-	br := bufio.NewReaderSize(guestConn, clientHelloBufferSize)
+	br := bufio.NewReaderSize(guestConn, maxClientHelloWireLen)
 	sni, alpn, _, err := PeekSNI(br)
 
 	// Reset read deadline.

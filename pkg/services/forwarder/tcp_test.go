@@ -544,7 +544,7 @@ func generateSelfSignedCert(t *testing.T) tls.Certificate {
 // connections, without the policy checks. It returns the PeekSNI error, if any;
 // relay errors are not observable (they are logged in production).
 func proxyReplay(guestConn, serverConn net.Conn) error {
-	br := bufio.NewReaderSize(guestConn, clientHelloBufferSize)
+	br := bufio.NewReaderSize(guestConn, maxClientHelloWireLen)
 	_, _, _, err := PeekSNI(br)
 	if err != nil {
 		guestConn.Close()
@@ -788,7 +788,7 @@ func TestByteReplay_PeekedMatchesBuffered(t *testing.T) {
 				_, _ = guest.Write(ch)
 			}()
 
-			br := bufio.NewReaderSize(proxyGuest, maxClientHelloLen+5*5+4)
+			br := bufio.NewReaderSize(proxyGuest, maxClientHelloWireLen)
 			_, _, _, err := PeekSNI(br)
 			require.NoError(t, err)
 

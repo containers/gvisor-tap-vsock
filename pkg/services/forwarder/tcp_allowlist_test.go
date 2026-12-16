@@ -149,16 +149,24 @@ func (n *testNetwork) dial(t *testing.T, addr tcpip.Address, timeout time.Durati
 
 // sendClientHello connects to addr and sends a ClientHello for example.com.
 func (n *testNetwork) sendClientHello(t *testing.T, addr tcpip.Address) net.Conn {
+	return n.send(t, addr, buildClientHelloBytes("example.com"))
+}
+
+func (n *testNetwork) send(t *testing.T, addr tcpip.Address, data []byte) net.Conn {
 	conn, err := n.dial(t, addr, 5*time.Second)
 	require.NoError(t, err)
-	_, err = conn.Write(buildClientHelloBytes("example.com"))
+	_, err = conn.Write(data)
 	require.NoError(t, err)
 	return conn
 }
 
-// requireRelayed checks that the server received the ClientHello and that its
-// answer reaches the guest.
+// requireRelayed checks that the server received the ClientHello of
+// sendClientHello and that its answer reaches the guest.
 func (n *testNetwork) requireRelayed(t *testing.T, conn net.Conn) {
+	n.requireRelayedData(t, conn, buildClientHelloBytes("example.com"))
+}
+
+func (n *testNetwork) requireRelayedData(t *testing.T, conn net.Conn, want []byte) {
 	var server net.Conn
 	select {
 	case server = <-n.servers:
@@ -168,7 +176,6 @@ func (n *testNetwork) requireRelayed(t *testing.T, conn net.Conn) {
 	t.Cleanup(func() { server.Close() })
 	require.NoError(t, server.SetDeadline(time.Now().Add(5*time.Second)))
 
-	want := buildClientHelloBytes("example.com")
 	got := make([]byte, len(want))
 	_, err := io.ReadFull(server, got)
 	require.NoError(t, err)
@@ -198,6 +205,16 @@ func TestTLSAllowlist_LooksUpAbsoluteName(t *testing.T) {
 	n.requireRelayed(t, conn)
 	require.Equal(t, "example.com.", <-n.lookups)
 	require.Equal(t, "203.0.113.10:443", <-n.dials)
+}
+
+// The inspection buffer must hold a ClientHello of maximum size even if it uses
+// more records than it needs.
+func TestTLSAllowlist_MaxSizeClientHello(t *testing.T) {
+	n := newTestNetwork(t, 10, testServerIP, nil)
+	for _, records := range []int{5, 6, 64} {
+		data := buildMaxSizeClientHello(records)
+		n.requireRelayedData(t, n.send(t, testServerIP, data), data)
+	}
 }
 
 func TestTLSAllowlist_SpoofedSNI(t *testing.T) {

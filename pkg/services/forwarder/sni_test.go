@@ -731,7 +731,7 @@ func TestPeekSNI_OneByteRecordsLeaveReaderIntact(t *testing.T) {
 		opts.fragmentAt = append(opts.fragmentAt, i)
 	}
 	data := buildClientHello(opts)
-	br := bufio.NewReaderSize(bytes.NewReader(data), clientHelloBufferSize)
+	br := bufio.NewReaderSize(bytes.NewReader(data), maxClientHelloWireLen)
 	sni, _, peeked, err := PeekSNI(br)
 	require.NoError(t, err)
 	require.Equal(t, "example.com", sni)
@@ -819,7 +819,7 @@ func TestPeekSNI_EmptyInput(t *testing.T) {
 func TestPeekSNI_OneByte(t *testing.T) {
 	br := bufio.NewReader(bytes.NewReader([]byte{0x16}))
 	_, _, _, err := PeekSNI(br)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrShortRead)
 }
 
 func TestPeekSNI_HeaderOnly(t *testing.T) {
@@ -827,7 +827,7 @@ func TestPeekSNI_HeaderOnly(t *testing.T) {
 	data := []byte{0x16, 0x03, 0x01, 0x00, 0x00}
 	br := bufio.NewReader(bytes.NewReader(data))
 	_, _, _, err := PeekSNI(br)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrNotTLS)
 }
 
 func TestPeekSNI_RecordLenOverflow(t *testing.T) {
@@ -843,7 +843,7 @@ func TestPeekSNI_RecordLenOverflow(t *testing.T) {
 	}
 	br := bufio.NewReader(bytes.NewReader(data))
 	_, _, _, err := PeekSNI(br)
-	require.Error(t, err, "should not panic with truncated data")
+	require.ErrorIs(t, err, ErrShortRead, "should not panic with truncated data")
 }
 
 func TestPeekSNI_RecordLenZero(t *testing.T) {
@@ -871,7 +871,7 @@ func TestPeekSNI_SessionIDLenOverflow(t *testing.T) {
 	}
 	br := bufio.NewReader(bytes.NewReader(data))
 	_, _, _, err := PeekSNI(br)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrShortRead)
 }
 
 func TestPeekSNI_CipherSuiteLenOverflow(t *testing.T) {
@@ -883,7 +883,7 @@ func TestPeekSNI_CipherSuiteLenOverflow(t *testing.T) {
 	}
 	br := bufio.NewReader(bytes.NewReader(data))
 	_, _, _, err := PeekSNI(br)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrShortRead)
 }
 
 func TestPeekSNI_ExtLenOverflow(t *testing.T) {
@@ -902,7 +902,7 @@ func TestPeekSNI_ExtLenOverflow(t *testing.T) {
 	}
 	br := bufio.NewReader(bytes.NewReader(data))
 	_, _, _, err := PeekSNI(br)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrShortRead)
 }
 
 func TestPeekSNI_ExtsTotalLenOverflow(t *testing.T) {
@@ -918,7 +918,7 @@ func TestPeekSNI_ExtsTotalLenOverflow(t *testing.T) {
 	}
 	br := bufio.NewReader(bytes.NewReader(data))
 	_, _, _, err := PeekSNI(br)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrShortRead)
 }
 
 func TestPeekSNI_SNIInternalLenMismatch(t *testing.T) {
@@ -934,20 +934,75 @@ func TestPeekSNI_SNIInternalLenMismatch(t *testing.T) {
 	data := buildClientHello(opts)
 	br := bufio.NewReader(bytes.NewReader(data))
 	_, _, _, err := PeekSNI(br)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrNoSNI)
 }
 
-func TestPeekSNI_TruncatedMidExtension(t *testing.T) {
-	data := buildClientHelloBytes("example.com")
-	// Truncate 5 bytes from the end (mid-extension).
-	if len(data) > 10 {
-		data = data[:len(data)-5]
-		// Also fix the record length.
-		binary.BigEndian.PutUint16(data[3:5], uint16(len(data)-5))
+// The body is cut at every possible length. The record and handshake lengths
+// match what is left, so that the parser sees a complete message and must
+// detect the truncation from the lengths inside the body.
+func TestPeekSNI_TruncatedBody(t *testing.T) {
+	opts := defaultOpts()
+	opts.sessionID = []byte{1, 2, 3, 4}
+	hs := buildClientHello(opts)[tlsRecordHeaderLen:]
+	body := hs[handshakeHeaderLen:]
+	// version, random, session ID, cipher suites, compression methods
+	extsOff := 2 + 32 + 1 + len(opts.sessionID) + 2 + 2*len(opts.cipherSuites) + 1 + len(opts.compressionMethods)
+	require.Less(t, extsOff, len(body))
+
+	for n := range body {
+		msg := append([]byte{tlsHandshakeClientHello, 0, byte(n >> 8), byte(n)}, body[:n]...)
+		_, _, _, err := PeekSNI(bufio.NewReader(bytes.NewReader(wrapTLSRecord(msg, opts.version))))
+		if n == extsOff || n == extsOff+1 {
+			// Extensions are optional: without a whole length field, there are none.
+			require.ErrorIs(t, err, ErrNoSNI, "body cut at %d", n)
+		} else {
+			require.ErrorIs(t, err, ErrShortRead, "body cut at %d", n)
+		}
 	}
-	br := bufio.NewReader(bytes.NewReader(data))
+}
+
+func TestParseSNIExtension_TooShort(t *testing.T) {
+	for _, data := range [][]byte{nil, {0x00}} {
+		_, err := parseSNIExtension(data)
+		require.ErrorIs(t, err, ErrShortRead)
+	}
+}
+
+// buildMaxSizeClientHello returns a ClientHello for example.com with the largest
+// accepted body, split in the given number of records.
+func buildMaxSizeClientHello(records int) []byte {
+	msg := make([]byte, handshakeHeaderLen+maxClientHelloLen)
+	copy(msg, buildClientHello(defaultOpts())[tlsRecordHeaderLen:])
+	msg[1], msg[2], msg[3] = 0x01, 0x00, 0x00 // 65536
+
+	var splits []int
+	for i := 1; i < records; i++ {
+		splits = append(splits, i*len(msg)/records)
+	}
+	return fragmentIntoRecords(msg, 0x0301, splits)
+}
+
+// TestTLSAllowlist_MaxSizeClientHello covers the accepted record counts.
+func TestPeekSNI_TooManyRecords(t *testing.T) {
+	br := bufio.NewReaderSize(bytes.NewReader(buildMaxSizeClientHello(65)), maxClientHelloWireLen)
 	_, _, _, err := PeekSNI(br)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrShortRead)
+}
+
+func TestPeekSNI_BodyTooLarge(t *testing.T) {
+	data := buildMaxSizeClientHello(5)
+	data[tlsRecordHeaderLen+3] = 0x01 // 65537
+	_, _, _, err := PeekSNI(bufio.NewReaderSize(bytes.NewReader(data), maxClientHelloWireLen))
+	require.ErrorIs(t, err, ErrNotTLS)
+}
+
+func TestPeekSNI_OtherRecordTypeInsideClientHello(t *testing.T) {
+	opts := defaultOpts()
+	opts.fragmentAt = []int{30}
+	data := buildClientHello(opts)
+	data[tlsRecordHeaderLen+30] = 0x17 // application data
+	_, _, _, err := PeekSNI(bufio.NewReader(bytes.NewReader(data)))
+	require.ErrorIs(t, err, ErrNotTLS)
 }
 
 func TestPeekSNI_AllZeros(t *testing.T) {
@@ -1657,6 +1712,11 @@ func TestParseALPNExtension(t *testing.T) {
 		data     []byte
 		expected []string
 	}{
+		{
+			name:     "ProtocolLenOverflow", // claims 5 bytes, 2 are left
+			data:     []byte{0x00, 0x03, 0x05, 'h', '2'},
+			expected: nil,
+		},
 		{
 			name: "H2AndHTTP11",
 			data: func() []byte {
