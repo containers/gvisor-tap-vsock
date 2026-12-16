@@ -96,7 +96,7 @@ var _ = ginkgo.Describe("ICMP forwarding", func() {
 
 	// newForwardingStack returns the capture endpoint of a stack set up like the
 	// virtual network's, with the ICMP forwarder applying nat.
-	newForwardingStack := func(nat map[tcpip.Address]tcpip.Address) *captureEndpoint {
+	newForwardingStack := func(nat map[tcpip.Address]tcpip.Address, blockOutbound bool) *captureEndpoint {
 		s := stack.New(stack.Options{
 			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
 			TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4},
@@ -111,7 +111,7 @@ var _ = ginkgo.Describe("ICMP forwarding", func() {
 		s.SetSpoofing(1, true)
 		s.SetPromiscuousMode(1, true)
 		s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
-		s.SetTransportProtocolHandler(icmp.ProtocolNumber4, ICMP(s, nat, &sync.Mutex{}).HandlePacket)
+		s.SetTransportProtocolHandler(icmp.ProtocolNumber4, ICMP(s, nat, &sync.Mutex{}, blockOutbound).HandlePacket)
 		return ep
 	}
 
@@ -120,7 +120,7 @@ var _ = ginkgo.Describe("ICMP forwarding", func() {
 	// the address that it pinged, because Linux drops a packet arriving on eth0
 	// with a loopback source.
 	ginkgo.It("should reply from the address the VM pinged, not the NAT target", func() {
-		ep := newForwardingStack(map[tcpip.Address]tcpip.Address{hostIP: header.IPv4Loopback})
+		ep := newForwardingStack(map[tcpip.Address]tcpip.Address{hostIP: header.IPv4Loopback}, false)
 
 		ep.DeliverNetworkPacket(ipv4.ProtocolNumber, echoRequest(vmIP, hostIP, 25943, 1))
 
@@ -141,7 +141,7 @@ var _ = ginkgo.Describe("ICMP forwarding", func() {
 	// answers pings to its own addresses, so the forwarder must leave them
 	// alone, or the VM gets a second reply to every ping.
 	ginkgo.It("should leave pings to the gateway's own address to the stack", func() {
-		ep := newForwardingStack(map[tcpip.Address]tcpip.Address{gatewayIP: header.IPv4Loopback})
+		ep := newForwardingStack(map[tcpip.Address]tcpip.Address{gatewayIP: header.IPv4Loopback}, false)
 
 		ep.DeliverNetworkPacket(ipv4.ProtocolNumber, echoRequest(vmIP, gatewayIP, 25943, 1))
 
@@ -151,5 +151,20 @@ var _ = ginkgo.Describe("ICMP forwarding", func() {
 		gomega.Expect(header.IPv4(reply.ToView().AsSlice()).SourceAddress()).To(gomega.Equal(gatewayIP))
 
 		gomega.Consistently(ep.written, time.Second).ShouldNot(gomega.Receive(), "second echo reply written to the VM")
+	})
+
+	// Both outbound restrictions drop pings, which could otherwise carry data
+	// out. Pings to the gateway itself are answered by the stack.
+	ginkgo.It("should drop pings to other addresses when outbound traffic is blocked", func() {
+		ep := newForwardingStack(map[tcpip.Address]tcpip.Address{hostIP: header.IPv4Loopback}, true)
+
+		ep.DeliverNetworkPacket(ipv4.ProtocolNumber, echoRequest(vmIP, hostIP, 25943, 1))
+		gomega.Consistently(ep.written, time.Second).ShouldNot(gomega.Receive(), "echo reply written to the VM")
+
+		ep.DeliverNetworkPacket(ipv4.ProtocolNumber, echoRequest(vmIP, gatewayIP, 25943, 2))
+		var reply *stack.PacketBuffer
+		gomega.Eventually(ep.written, 5*time.Second).Should(gomega.Receive(&reply), "no echo reply from the gateway")
+		defer reply.DecRef()
+		gomega.Expect(header.IPv4(reply.ToView().AsSlice()).SourceAddress()).To(gomega.Equal(gatewayIP))
 	})
 })

@@ -14,9 +14,18 @@ type Forwarder struct {
 	stack   *stack.Stack
 }
 
-func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex) *Forwarder {
+// ICMP forwards the echo requests of the guest. An echo payload can carry
+// arbitrary data and has no domain to check against an allowlist, so
+// blockOutbound must be set as soon as any outbound restriction is active.
+func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, blockOutbound bool) *Forwarder {
 	return NewForwarder(s, func(r *ICMPForwarderRequest) {
 		localAddress := r.ID().LocalAddress
+
+		if blockOutbound {
+			log.Debugf("Blocking outbound ICMP to %s", localAddress.String())
+			r.Packet().DecRef()
+			return
+		}
 
 		// Apply NAT translation if needed
 		natLock.Lock()
