@@ -29,6 +29,8 @@ const (
 	tlsContentTypeHandshake = 0x16
 	tlsHandshakeClientHello = 0x01
 	tlsMaxRecordLen         = 16384
+	tlsRecordHeaderLen      = 5
+	handshakeHeaderLen      = 4
 	// maxClientHelloLen is the maximum accepted handshake body length.
 	// A real ClientHello rarely exceeds a few KB; 65536 is generous.
 	// This prevents an attacker from forcing huge Peek calls via a
@@ -63,111 +65,52 @@ func PeekSNI(br *bufio.Reader) (sni string, alpn []string, peeked int, err error
 		return "", nil, 1, ErrNotTLS
 	}
 
-	// Peek at the first TLS record header (5 bytes).
-	hdr, err = br.Peek(5)
-	if err != nil || len(hdr) < 5 {
-		return "", nil, len(hdr), ErrShortRead
-	}
-
-	recordLen := int(binary.BigEndian.Uint16(hdr[3:5]))
-	if recordLen == 0 || recordLen > tlsMaxRecordLen {
-		return "", nil, 5, ErrNotTLS
-	}
-
-	// Peek the entire first TLS record.
-	totalPeeked := 5 + recordLen
-	data, err := br.Peek(totalPeeked)
-	if err != nil || len(data) < totalPeeked {
-		return "", nil, len(data), ErrShortRead
-	}
-
-	// The handshake payload starts at offset 5.
-	// We need at least 4 bytes for handshake type (1) + length (3).
-	payload := data[5:]
-	if len(payload) < 4 {
-		return "", nil, totalPeeked, ErrNotTLS
-	}
-
-	if payload[0] != tlsHandshakeClientHello {
-		return "", nil, totalPeeked, ErrNotTLS
-	}
-
-	// Handshake message length (3 bytes, big-endian).
-	hsLen := int(payload[1])<<16 | int(payload[2])<<8 | int(payload[3])
-	if hsLen > maxClientHelloLen {
-		return "", nil, totalPeeked, ErrNotTLS
-	}
-
-	// The handshake message body starts at payload[4:].
-	// If hsLen > len(payload)-4, the ClientHello spans multiple TLS records.
-	hsBody := payload[4:]
-
-	for len(hsBody) < hsLen {
-		// Need more data from subsequent TLS records.
-		// Peek the next record header.
-		nextHdrEnd := totalPeeked + 5
-		data, err = br.Peek(nextHdrEnd)
-		if err != nil || len(data) < nextHdrEnd {
+	// Collect the handshake message one TLS record at a time, until the 4-byte
+	// handshake header (type + 24-bit length) and then the body it announces
+	// are complete. RFC 8446 section 5.1 allows a record boundary anywhere in
+	// the message, including inside that header.
+	//
+	// The payloads are copied into hs: the slices returned by Peek alias the
+	// buffer of br, whose content the caller replays to the server.
+	var hs []byte
+	msgLen := handshakeHeaderLen
+	for len(hs) < msgLen {
+		hdrEnd := peeked + tlsRecordHeaderLen
+		data, err := br.Peek(hdrEnd)
+		if err != nil {
 			return "", nil, len(data), ErrShortRead
 		}
-
-		nextHdr := data[totalPeeked:]
-		if nextHdr[0] != tlsContentTypeHandshake {
-			return "", nil, nextHdrEnd, ErrNotTLS
+		recHdr := data[peeked:]
+		if recHdr[0] != tlsContentTypeHandshake {
+			return "", nil, hdrEnd, ErrNotTLS
+		}
+		recordLen := int(binary.BigEndian.Uint16(recHdr[3:5]))
+		if recordLen == 0 || recordLen > tlsMaxRecordLen {
+			return "", nil, hdrEnd, ErrNotTLS
 		}
 
-		nextRecordLen := int(binary.BigEndian.Uint16(nextHdr[3:5]))
-		if nextRecordLen == 0 || nextRecordLen > tlsMaxRecordLen {
-			return "", nil, nextHdrEnd, ErrNotTLS
-		}
-
-		nextEnd := totalPeeked + 5 + nextRecordLen
-		data, err = br.Peek(nextEnd)
-		if err != nil || len(data) < nextEnd {
+		recEnd := hdrEnd + recordLen
+		data, err = br.Peek(recEnd)
+		if err != nil {
 			return "", nil, len(data), ErrShortRead
 		}
+		hs = append(hs, data[hdrEnd:recEnd]...)
+		peeked = recEnd
 
-		// Append the new record's payload to hsBody.
-		// We need to reassemble from scratch since Peek returns the full buffer.
-		totalPeeked = nextEnd
-		hsBody = reassembleHandshake(data)
-	}
-
-	// Truncate hsBody to exactly hsLen.
-	if len(hsBody) < hsLen {
-		return "", nil, totalPeeked, ErrShortRead
-	}
-	hsBody = hsBody[:hsLen]
-
-	sni, alpn, err = parseClientHello(hsBody)
-	return sni, alpn, totalPeeked, err
-}
-
-// reassembleHandshake extracts and concatenates all TLS record payloads from
-// the raw peeked data, then skips the 4-byte handshake header to return the
-// handshake message body. Only records with content type Handshake (0x16)
-// contribute to the assembled payload.
-func reassembleHandshake(data []byte) []byte {
-	var assembled []byte
-	off := 0
-	for off+5 <= len(data) {
-		if data[off] != tlsContentTypeHandshake {
-			break // stop on non-handshake record
+		if hs[0] != tlsHandshakeClientHello {
+			return "", nil, peeked, ErrNotTLS
 		}
-		recLen := int(binary.BigEndian.Uint16(data[off+3 : off+5]))
-		payloadStart := off + 5
-		payloadEnd := payloadStart + recLen
-		if payloadEnd > len(data) {
-			payloadEnd = len(data)
+		if len(hs) >= handshakeHeaderLen {
+			bodyLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+			if bodyLen > maxClientHelloLen {
+				return "", nil, peeked, ErrNotTLS
+			}
+			msgLen = handshakeHeaderLen + bodyLen
 		}
-		assembled = append(assembled, data[payloadStart:payloadEnd]...)
-		off = payloadEnd
 	}
-	// Skip the 4-byte handshake header (type + length).
-	if len(assembled) > 4 {
-		return assembled[4:]
-	}
-	return nil
+
+	sni, alpn, err = parseClientHello(hs[handshakeHeaderLen:msgLen])
+	return sni, alpn, peeked, err
 }
 
 // parseClientHello parses the ClientHello body (after the 4-byte handshake
@@ -294,18 +237,20 @@ func parseSNIExtension(data []byte) (string, error) {
 			if hostname == "" {
 				return "", nil
 			}
-			// Normalize: strip trailing dot (FQDN form) and lowercase
-			// (DNS is case-insensitive per RFC 4343).
+			// Strip the trailing dot (FQDN form).
 			hostname = strings.TrimSuffix(hostname, ".")
-			hostname = strings.ToLower(hostname)
 			if hostname == "" {
 				return "", nil
 			}
 			// Reject hostnames with invalid characters (null bytes,
 			// control chars, non-ASCII). Valid: [a-zA-Z0-9._-]
+			// This must see the bytes the server will see: ToLower maps
+			// some non-ASCII characters to ASCII, such as U+212A to "k".
 			if !isValidSNIHostname(hostname) {
 				return "", nil
 			}
+			// DNS is case-insensitive per RFC 4343.
+			hostname = strings.ToLower(hostname)
 			// Reject IP literals per RFC 6066 §3: "Literal IPv4 and IPv6
 			// addresses are not permitted in HostName."
 			if net.ParseIP(hostname) != nil {
