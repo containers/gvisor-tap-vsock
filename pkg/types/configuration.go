@@ -63,7 +63,32 @@ type Configuration struct {
 	// EC2 Metadata Service Access
 	Ec2MetadataAccess bool `yaml:"ec2MetadataAccess,omitempty"`
 
+	// Block all guest-initiated outbound TCP, UDP and ICMP traffic. Host→guest
+	// forwarding still works, and so do the DNS and DHCP servers of the gateway:
+	// set OutboundAllow as well to restrict the names that the guest can resolve.
+	// Takes precedence over OutboundAllow for all forwarded traffic, including
+	// traffic to the gateway.
+	//
+	// Neither this nor OutboundAllow covers the API that gvproxy serves to the
+	// guest on port 80 of GatewayIP, which can open ports on the host and make it
+	// resolve names. Protect it with an API token that the guest does not know.
+	BlockAllOutbound bool `yaml:"blockAllOutbound,omitempty"`
+
+	// OutboundAllow is a list of regex patterns for allowed outbound domains.
+	// When non-empty, all outbound is blocked except DNS queries and TLS connections
+	// (port 443) whose name matches at least one pattern. Each string is compiled
+	// as a regexp at startup.
+	//
+	// Patterns are matched against the lowercased name without its final dot. They
+	// match anywhere in the name unless anchored: use `^example\.com$` to allow
+	// only that domain, as `example\.com` also allows example.com.evil.org.
+	//
+	// Traffic to GatewayIP is exempt, unless BlockAllOutbound is set. Traffic to
+	// GatewayVirtualIPs is not.
+	OutboundAllow []string `yaml:"outboundAllow,omitempty"`
+
 	// Maximum number of in-flight TCP connection forwarding attempts (default: 128)
+	// With OutboundAllow, this includes the connections waiting for a TLS ClientHello.
 	TCPMaxInFlight int `yaml:"tcpMaxInFlight,omitempty"`
 
 	// Timeout in seconds for outbound TCP connection attempts (default: 30)
