@@ -1,13 +1,12 @@
 ---
 name: update-gvisor
 description: >-
-  Bump gvisor.dev/gvisor using commits from upstream’s go branch only; surface
+  Use when the user wants to update, bump, or refresh the gvisor.dev/gvisor
+  dependency. Bump using commits from upstream’s go branch only; surface
   several candidate commits with a changelog from the repo’s current version.
   Verify each candidate SHA includes regenerated Go artifacts (e.g. state
   autogen); on go, those files often land in the commit after the hand-written
   change.
-trigger: When the user wants to update, bump, or refresh the gvisor dependency
-user_invocable: true
 ---
 
 # Update gvisor.dev/gvisor (go branch only)
