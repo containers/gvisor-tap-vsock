@@ -58,7 +58,39 @@ For each candidate, record:
 - Full **40-character** SHA (what `go get` should use).
 - **Commit date** (author or committer, be consistent).
 - **One-line** subject from `git log -1 --format=%s`.
+- **`go` directive** from the candidate’s `go.mod`, and whether it is newer than ours (see below).
 - Short **rationale** (e.g. “newest on go”, “includes tcpip fix for …”, “smaller delta from current”).
+
+### Check the `go` directive of each candidate (required)
+
+`go get` raises the `go` directive in our `go.mod` to the highest one required by any dependency. If a candidate’s `go.mod` requires a newer Go than ours (even a patch bump, e.g. `1.25.0` → `1.25.5`), bumping gvisor **silently raises the minimum Go version of this project**, which drops support for the Go versions tested in CI (`go-version` matrix in `.github/workflows/go.yml`).
+
+1. Compare our directive with each candidate’s:
+
+   ```bash
+   grep -E '^(go|toolchain) ' go.mod                                   # ours
+   git -C /tmp/gvisor-go show <CANDIDATE_FULL>:go.mod | grep -E '^(go|toolchain) '
+   ```
+
+2. **If any candidate requires a newer Go**, flag it in the candidate table and **ask the user** whether raising the minimum Go version is acceptable. Do not proceed with such a candidate without explicit approval.
+
+3. Also offer the **newest commit on `go` that does not raise our `go` directive**, as an extra candidate. Walk the first-parent history (the `Merge release-… (automated)` commits that make up the `go` branch mainline) of commits that changed `go.mod`, newest first, until one is compatible; the newest compatible pin is the first parent of the commit after it:
+
+   ```bash
+   OURS=$(awk '$1=="go"{print $2}' go.mod)
+   cd /tmp/gvisor-go
+   NEWER=
+   for c in $(git log --first-parent --format=%H origin/go -- go.mod); do
+     v=$(git show "$c:go.mod" | awk '$1=="go"{print $2}')
+     if [ "$(printf '%s\n%s\n' "$v" "$OURS" | sort -V | tail -n1)" = "$OURS" ]; then
+       if [ -z "$NEWER" ]; then git rev-parse origin/go; else git rev-parse "$NEWER^1"; fi
+       break
+     fi
+     NEWER=$c
+   done
+   ```
+
+   This commit can be much older than the tip; show its date and the changelog it **misses** compared with the tip (`git log --oneline <COMPAT>..origin/go`), so the user can weigh staying on the current Go version against the fixes they would forgo.
 
 ### Verify each candidate is a complete module snapshot (required)
 
@@ -113,6 +145,8 @@ Present the changelog **per candidate** (or one shared log if options are nested
    go mod vendor
    ```
 
+   Then check `git diff go.mod` for changes to the `go` or `toolchain` lines. If either changed and the user has not already approved it, **stop and ask** before continuing. If a newer minimum Go version is approved, update the `go-version` matrix in `.github/workflows/go.yml` so CI no longer tests Go versions below the new minimum.
+
 2. Build and test:
 
    ```bash
@@ -121,7 +155,7 @@ Present the changelog **per candidate** (or one shared log if options are nested
 
    Run targeted tests if the bump touches networking behavior (project’s `test/`, CI scripts, etc.).
 
-3. Summarize the PR/commit for humans: old pseudo-version → new, full SHA, and 2–3 bullets from the changelog.
+3. Summarize the PR/commit for humans: old pseudo-version → new, full SHA, any `go` directive change, and 2–3 bullets from the changelog.
 
 ## Anti-patterns
 
@@ -129,6 +163,7 @@ Present the changelog **per candidate** (or one shared log if options are nested
 - Running **`go get gvisor.dev/gvisor@latest`** without verifying the resolved revision is on the **`go`** branch and without showing commit options plus changelog.
 - Proposing **`go get` SHAs** from `go` **without checking** that the revision includes **regenerated Go files** where the branch split hand-written edits and autogen across consecutive commits.
 - Vendoring updates without **`go mod tidy`** when imports or indirect deps shift.
+- Letting a gvisor bump **silently raise the `go` directive** in `go.mod` without asking the user and without offering a candidate that keeps the current Go version.
 
 ## Reference
 
