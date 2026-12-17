@@ -1,13 +1,17 @@
 package forwarder
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/containers/gvisor-tap-vsock/pkg/sshclient"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -238,5 +242,127 @@ var _ = ginkgo.Describe("port forwarding", func() {
 		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 		gomega.Expect(host).To(gomega.Equal(clientIP),
 			fmt.Sprintf("child saw %s, expected client IP %s (gateway is 10.0.2.1)", host, clientIP))
+	})
+})
+
+// Closing the forwarder must not break connections it already accepted: their
+// proxies dial the stack in their own goroutines, which can run after Close.
+var _ = ginkgo.Describe("ports forwarder close", func() {
+	loopbackIP := net.ParseIP("127.0.0.1")
+	remote := net.JoinHostPort(childIP.String(), "9")
+
+	// newForwarder returns a forwarder on a fresh stack. The stack is
+	// destroyed when the spec ends, after the forwarder is closed (cleanups
+	// run in reverse order).
+	newForwarder := func() *PortsForwarder {
+		s := newTestStack()
+		ginkgo.DeferCleanup(s.Destroy)
+		f := NewPortsForwarder(s)
+		ginkgo.DeferCleanup(f.Close)
+		return f
+	}
+
+	ginkgo.It("lets TCP connections accepted before Close dial the stack", func() {
+		for i := 0; i < 20; i++ {
+			f := newForwarder()
+			local := freeHostAddr("tcp", loopbackIP)
+			gomega.Expect(f.Expose(types.TCP, local, remote)).To(gomega.Succeed())
+			conn, err := net.Dial("tcp", local)
+			gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+			gomega.Expect(f.Close()).To(gomega.Succeed())
+			// Wait for the proxy to give up on this connection, which it
+			// does after its dial into the stack.
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, _ = io.Copy(io.Discard, conn)
+			conn.Close()
+		}
+	})
+
+	ginkgo.It("refuses to expose after Close", func() {
+		f := newForwarder()
+		gomega.Expect(f.Close()).To(gomega.Succeed())
+		err := f.Expose(types.TCP, freeHostAddr("tcp", loopbackIP), remote)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("closed")))
+	})
+
+	ginkgo.It("lets UDP datagrams received before Close dial the stack", func() {
+		for i := 0; i < 20; i++ {
+			f := newForwarder()
+			local := freeHostAddr("udp", loopbackIP)
+			gomega.Expect(f.Expose(types.UDP, local, remote)).To(gomega.Succeed())
+			conn, err := net.Dial("udp", local)
+			gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+			_, err = conn.Write([]byte("ping"))
+			gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+			gomega.Expect(f.Close()).To(gomega.Succeed())
+			time.Sleep(20 * time.Millisecond)
+			conn.Close()
+		}
+	})
+})
+
+// fakeTunnelClient stands in for an SSH client and records whether it was
+// closed.
+type fakeTunnelClient struct {
+	closed atomic.Bool
+}
+
+func (c *fakeTunnelClient) Tunnel(_ context.Context) (sshclient.CloseWriteConn, error) {
+	return nil, errors.New("fake tunnel")
+}
+
+func (c *fakeTunnelClient) Close() { c.closed.Store(true) }
+
+var _ = ginkgo.Describe("ssh tunnel close", func() {
+	ginkgo.It("closes a client whose creation finishes after close", func() {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		client := &fakeTunnelClient{}
+		tunnel := &sshTunnel{create: func(_ context.Context) (sshTunnelClient, error) {
+			close(started)
+			<-release
+			return client, nil
+		}}
+
+		dialErr := make(chan error, 1)
+		go func() {
+			_, err := tunnel.dial(context.Background())
+			dialErr <- err
+		}()
+		<-started
+
+		closed := make(chan struct{})
+		go func() {
+			tunnel.close()
+			close(closed)
+		}()
+		// close must not wait for a client that is still being created.
+		gomega.Eventually(closed, time.Second).Should(gomega.BeClosed())
+
+		close(release)
+		gomega.Eventually(dialErr, time.Second).Should(gomega.Receive(gomega.MatchError(gomega.ContainSubstring("closed"))))
+		gomega.Expect(client.closed.Load()).To(gomega.BeTrue())
+	})
+
+	ginkgo.It("refuses to dial after close", func() {
+		created := false
+		tunnel := &sshTunnel{create: func(_ context.Context) (sshTunnelClient, error) {
+			created = true
+			return &fakeTunnelClient{}, nil
+		}}
+		tunnel.close()
+		_, err := tunnel.dial(context.Background())
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("closed")))
+		gomega.Expect(created).To(gomega.BeFalse())
+	})
+
+	ginkgo.It("closes the client it created", func() {
+		client := &fakeTunnelClient{}
+		tunnel := &sshTunnel{create: func(_ context.Context) (sshTunnelClient, error) {
+			return client, nil
+		}}
+		_, _ = tunnel.dial(context.Background())
+		tunnel.close()
+		gomega.Expect(client.closed.Load()).To(gomega.BeTrue())
 	})
 })

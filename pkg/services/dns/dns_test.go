@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containers/gvisor-tap-vsock/pkg/services/filter"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/foxcpp/go-mockdns"
 	"github.com/miekg/dns"
@@ -27,7 +28,7 @@ var _ = ginkgo.Describe("dns add test", func() {
 	var server *Server
 
 	ginkgo.BeforeEach(func() {
-		server, _ = New(nil, nil, []types.Zone{})
+		server, _ = New(nil, nil, []types.Zone{}, nil, nil)
 	})
 
 	ginkgo.It("should add dns zone with ip", func() {
@@ -170,7 +171,7 @@ var _ = ginkgo.Describe("dns add test", func() {
 					},
 				},
 			},
-		})
+		}, nil, nil)
 		gomega.Expect(server.addZone(types.Zone{
 			Name: "testing.",
 			Records: []types.Record{
@@ -244,7 +245,7 @@ var _ = ginkgo.Describe("dns add test", func() {
 	ginkgo.It("should preserve Protected flag when merging into existing zone", func() {
 		server, _ = New(nil, nil, []types.Zone{
 			{Name: "system.internal.", Protected: true, DefaultIP: net.ParseIP("10.0.0.1")},
-		})
+		}, nil, nil)
 		err := server.addZone(types.Zone{
 			Name:    "system.internal.",
 			Records: []types.Record{{Name: "api", IP: net.ParseIP("10.0.0.2")}},
@@ -279,7 +280,7 @@ var _ = ginkgo.Describe("dns zone validation", func() {
 				Protected: true,
 				DefaultIP: net.ParseIP("192.168.127.1"),
 			},
-		})
+		}, nil, nil)
 	})
 
 	ginkgo.It("should reject empty zone name", func() {
@@ -480,7 +481,7 @@ var _ = ginkgo.Describe("TXT records", func() {
 			},
 		}
 
-		nameserver, cleanup, err = startDNSServer(upstream)
+		nameserver, cleanup, err = startDNSServer(upstream, nil)
 		gomega.Expect(err).To(gomega.BeNil())
 		time.Sleep(100 * time.Millisecond)
 
@@ -579,7 +580,7 @@ var _ = ginkgo.Describe("forwarding unhandled record types", func() {
 				},
 			},
 		}
-		server, err = NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream)
+		server, err = NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream, nil, nil)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 		// Point the raw forwarder at the mock upstream server. Its AAAA
 		// response intentionally differs from the typed resolver's response.
@@ -726,7 +727,7 @@ var _ = ginkgo.Describe("upstream lookup errors", func() {
 	qtypes := []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeMX, dns.TypeNS, dns.TypeSRV, dns.TypeTXT}
 
 	query := func(err error, qtype uint16) *dns.Msg {
-		server, newErr := NewWithUpstreamResolver(nil, nil, []types.Zone{}, &failingResolver{err: err})
+		server, newErr := NewWithUpstreamResolver(nil, nil, []types.Zone{}, &failingResolver{err: err}, nil, nil)
 		gomega.Expect(newErr).ToNot(gomega.HaveOccurred())
 		m := new(dns.Msg)
 		m.SetQuestion("example.org.", qtype)
@@ -774,7 +775,7 @@ var _ = ginkgo.Describe("name without records of the requested type", func() {
 	notFound := &net.DNSError{Err: "no such host", Name: "example.org.", IsNotFound: true}
 
 	query := func(upstream upstreamResolver, qtype uint16) *dns.Msg {
-		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream)
+		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream, nil, nil)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 		m := new(dns.Msg)
 		m.SetQuestion("example.org.", qtype)
@@ -826,7 +827,7 @@ func TestDNS(t *testing.T) {
 		},
 	}
 
-	nameserver, cleanup, err := startDNSServer(upstream)
+	nameserver, cleanup, err := startDNSServer(upstream, nil)
 	require.NoError(t, err)
 	defer cleanup()
 	time.Sleep(100 * time.Millisecond)
@@ -862,7 +863,279 @@ func TestDNS(t *testing.T) {
 	}
 }
 
-func startDNSServer(upstream upstreamResolver) (string, func(), error) {
+func TestDNSOutboundAllowBlocked(t *testing.T) {
+	upstream := &mockdns.Resolver{
+		Zones: map[string]mockdns.Zone{
+			"allowed.example.com.": {
+				A: []string{"1.2.3.4"},
+			},
+			"blocked.com.": {
+				A: []string{"5.6.7.8"},
+			},
+		},
+	}
+
+	allowlist := []*regexp.Regexp{
+		regexp.MustCompile(`^.*\.example\.com$`),
+	}
+
+	nameserver, cleanup, err := startDNSServer(upstream, allowlist)
+	require.NoError(t, err)
+	defer cleanup()
+	time.Sleep(100 * time.Millisecond)
+
+	r := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 5 * time.Second}
+			return d.DialContext(ctx, network, nameserver)
+		},
+	}
+
+	// Blocked domain should fail.
+	_, err = r.LookupHost(context.Background(), "blocked.com")
+	requireNXDOMAIN(t, err, "blocked.com should be blocked by outboundAllow")
+}
+
+func TestDNSOutboundAllowAllowed(t *testing.T) {
+	upstream := &mockdns.Resolver{
+		Zones: map[string]mockdns.Zone{
+			"allowed.example.com.": {
+				A: []string{"1.2.3.4"},
+			},
+		},
+	}
+
+	allowlist := []*regexp.Regexp{
+		regexp.MustCompile(`^.*\.example\.com$`),
+	}
+
+	nameserver, cleanup, err := startDNSServer(upstream, allowlist)
+	require.NoError(t, err)
+	defer cleanup()
+	time.Sleep(100 * time.Millisecond)
+
+	r := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 5 * time.Second}
+			return d.DialContext(ctx, network, nameserver)
+		},
+	}
+
+	// Allowed domain should resolve.
+	ips, err := r.LookupHost(context.Background(), "allowed.example.com")
+	require.NoError(t, err)
+	require.Contains(t, ips, "1.2.3.4")
+}
+
+func testResolver(nameserver string) *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 5 * time.Second}
+			return d.DialContext(ctx, network, nameserver)
+		},
+	}
+}
+
+func TestDNSDynamicAllowlistOnlyEnforces(t *testing.T) {
+	upstream := &mockdns.Resolver{
+		Zones: map[string]mockdns.Zone{
+			"api.github.com.": {A: []string{"1.2.3.4"}},
+			"blocked.com.":    {A: []string{"5.6.7.8"}},
+		},
+	}
+	obs := filter.NewFilterObserver(0)
+	obs.AddAllowlistDomain("github.com")
+
+	nameserver, cleanup, err := startDNSServerWithObserver(upstream, nil, obs)
+	require.NoError(t, err)
+	defer cleanup()
+	time.Sleep(100 * time.Millisecond)
+	r := testResolver(nameserver)
+
+	// With no static patterns, the dynamic allowlist alone must enforce.
+	_, err = r.LookupHost(context.Background(), "blocked.com")
+	requireNXDOMAIN(t, err, "blocked.com is not in the dynamic allowlist")
+
+	ips, err := r.LookupHost(context.Background(), "api.github.com")
+	require.NoError(t, err)
+	require.Contains(t, ips, "1.2.3.4")
+	require.True(t, obs.ResolvedTo("api.github.com", "1.2.3.4"),
+		"answers given to the guest must be recorded for the SNI check")
+
+	// Removing the last dynamic entry keeps enforcement on: nothing resolves.
+	obs.RemoveAllowlistDomain("github.com")
+	_, err = r.LookupHost(context.Background(), "blocked.com")
+	requireNXDOMAIN(t, err, "removing the last entry must not open DNS")
+	_, err = r.LookupHost(context.Background(), "api.github.com")
+	requireNXDOMAIN(t, err, "api.github.com was removed from the allowlist")
+}
+
+// Names under a domain block are answered NXDOMAIN, and the refusal is
+// recorded, whether or not an allowlist is enforced; other names resolve.
+func TestDNSRefusesBlockedDomains(t *testing.T) {
+	upstream := &mockdns.Resolver{
+		Zones: map[string]mockdns.Zone{
+			"www.blocked.example.": {A: []string{"5.6.7.8"}},
+			"other.example.":       {A: []string{"1.2.3.4"}},
+		},
+	}
+	obs := filter.NewFilterObserver(0)
+	obs.AddDomainBlocklistEntry("blocked.example", "test")
+
+	nameserver, cleanup, err := startDNSServerWithObserver(upstream, nil, obs)
+	require.NoError(t, err)
+	defer cleanup()
+	time.Sleep(100 * time.Millisecond)
+	r := testResolver(nameserver)
+
+	_, err = r.LookupHost(context.Background(), "WWW.Blocked.Example")
+	requireNXDOMAIN(t, err, "a blocked name must be answered NXDOMAIN")
+	require.False(t, obs.ResolvedTo("www.blocked.example", "5.6.7.8"))
+	blocked := obs.GetDNSQueries("blocked")
+	require.Len(t, blocked, 1)
+	require.Equal(t, "www.blocked.example", blocked[0].Domain)
+
+	ips, err := r.LookupHost(context.Background(), "other.example")
+	require.NoError(t, err)
+	require.Contains(t, ips, "1.2.3.4")
+
+	// The block also wins over an allowlist entry for the same name.
+	obs.AddAllowlistDomain("blocked.example")
+	_, err = r.LookupHost(context.Background(), "www.blocked.example")
+	requireNXDOMAIN(t, err)
+}
+
+func TestDNSStaticAndDynamicAllowlistUnion(t *testing.T) {
+	upstream := &mockdns.Resolver{
+		Zones: map[string]mockdns.Zone{
+			"static.example.com.": {A: []string{"1.1.1.1"}},
+			"trusted.org.":        {A: []string{"2.2.2.2"}},
+			"blocked.com.":        {A: []string{"3.3.3.3"}},
+		},
+	}
+	obs := filter.NewFilterObserver(0)
+	obs.AddAllowlistDomain("trusted.org")
+	static := []*regexp.Regexp{regexp.MustCompile(`^.*\.example\.com$`)}
+
+	nameserver, cleanup, err := startDNSServerWithObserver(upstream, static, obs)
+	require.NoError(t, err)
+	defer cleanup()
+	time.Sleep(100 * time.Millisecond)
+	r := testResolver(nameserver)
+
+	_, err = r.LookupHost(context.Background(), "static.example.com")
+	require.NoError(t, err)
+	_, err = r.LookupHost(context.Background(), "trusted.org")
+	require.NoError(t, err)
+	_, err = r.LookupHost(context.Background(), "blocked.com")
+	requireNXDOMAIN(t, err)
+}
+
+func TestDNSOutboundAllowLocalZoneNotAffected(t *testing.T) {
+	upstream := &mockdns.Resolver{
+		Zones: map[string]mockdns.Zone{},
+	}
+
+	allowlist := []*regexp.Regexp{
+		regexp.MustCompile(`^only-this\.com$`),
+	}
+
+	// Create a server with a local zone that would NOT match the allowlist.
+	server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{
+		{
+			Name:      "internal.",
+			DefaultIP: net.ParseIP("192.168.1.1"),
+		},
+	}, upstream, allowlist, nil)
+	require.NoError(t, err)
+
+	// Query for a domain in the local zone.
+	m := &dns.Msg{
+		Question: []dns.Question{{
+			Name:   "anything.internal.",
+			Qtype:  dns.TypeA,
+			Qclass: dns.ClassINET,
+		}},
+	}
+	m.SetReply(m)
+	server.handler.addAnswers(m)
+
+	// Local zone should still resolve (addLocalAnswers handles it before allowlist check).
+	require.NotEqual(t, dns.RcodeNameError, m.Rcode, "local zone query should not be blocked by outboundAllow")
+	require.NotEmpty(t, m.Answer, "local zone should return an answer")
+}
+
+// A domain block applies to local-zone names too: they are refused with
+// NXDOMAIN and recorded, while other local names still resolve.
+func TestDNSDomainBlockAppliesToLocalZone(t *testing.T) {
+	obs := filter.NewFilterObserver(0)
+	obs.AddDomainBlocklistEntry("api.corp.internal", "test")
+	server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{{
+		Name:      "corp.internal.",
+		DefaultIP: net.ParseIP("192.168.1.1"),
+	}}, &mockdns.Resolver{Zones: map[string]mockdns.Zone{}}, nil, obs)
+	require.NoError(t, err)
+
+	query := func(name string) *dns.Msg {
+		m := &dns.Msg{Question: []dns.Question{{Name: name, Qtype: dns.TypeA, Qclass: dns.ClassINET}}}
+		m.SetReply(m)
+		server.handler.addAnswers(m)
+		return m
+	}
+
+	blocked := query("api.corp.internal.")
+	require.Equal(t, dns.RcodeNameError, blocked.Rcode)
+	require.Empty(t, blocked.Answer)
+	records := obs.GetDNSQueries("blocked")
+	require.Len(t, records, 1)
+	require.Equal(t, "api.corp.internal", records[0].Domain)
+
+	other := query("www.corp.internal.")
+	require.Equal(t, dns.RcodeSuccess, other.Rcode)
+	require.NotEmpty(t, other.Answer)
+}
+
+func TestDNSOutboundAllowCaseNormalization(t *testing.T) {
+	upstream := &mockdns.Resolver{
+		Zones: map[string]mockdns.Zone{
+			"allowed.example.com.": {
+				A: []string{"1.2.3.4"},
+			},
+		},
+	}
+
+	// Lowercase allowlist pattern.
+	allowlist := []*regexp.Regexp{
+		regexp.MustCompile(`^allowed\.example\.com$`),
+	}
+
+	server, err := NewWithUpstreamResolver(nil, nil, nil, upstream, allowlist, nil)
+	require.NoError(t, err)
+
+	// Simulate a mixed-case DNS query — the handler should normalize to lowercase
+	// before checking the allowlist.
+	m := &dns.Msg{
+		Question: []dns.Question{{
+			Name:   "Allowed.Example.COM.",
+			Qtype:  dns.TypeA,
+			Qclass: dns.ClassINET,
+		}},
+	}
+	m.SetReply(m)
+	server.handler.addAnswers(m)
+
+	require.NotEqual(t, dns.RcodeNameError, m.Rcode,
+		"mixed-case query should match lowercase allowlist after normalization")
+}
+
+func startDNSServer(upstream upstreamResolver, outboundAllow []*regexp.Regexp) (string, func(), error) {
+	return startDNSServerWithObserver(upstream, outboundAllow, nil)
+}
+
+func startDNSServerWithObserver(upstream upstreamResolver, outboundAllow []*regexp.Regexp, observer *filter.FilterObserver) (string, func(), error) {
 	udpConn, err := net.ListenPacket("udp", "127.0.0.1:5354")
 	if err != nil {
 		return "", nil, err
@@ -873,7 +1146,7 @@ func startDNSServer(upstream upstreamResolver) (string, func(), error) {
 		return "", nil, err
 	}
 
-	server, err := NewWithUpstreamResolver(udpConn, tcpLn, nil, upstream)
+	server, err := NewWithUpstreamResolver(udpConn, tcpLn, nil, upstream, outboundAllow, observer)
 	if err != nil {
 		return "", nil, err
 	}
@@ -892,4 +1165,257 @@ func startDNSServer(upstream upstreamResolver) (string, func(), error) {
 		udpConn.Close()
 		tcpLn.Close()
 	}, nil
+}
+
+var _ = ginkgo.Describe("dns answer observer", func() {
+	type observation struct {
+		name string
+		ips  []string
+	}
+	var (
+		server *Server
+		seen   []observation
+	)
+
+	ginkgo.BeforeEach(func() {
+		upstream := &mockdns.Resolver{
+			Zones: map[string]mockdns.Zone{
+				"allowed.example.": {
+					A:    []string{"192.0.2.10", "192.0.2.11"},
+					AAAA: []string{"2001:db8::10"},
+				},
+			},
+		}
+		var err error
+		server, err = NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream, nil, nil)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		seen = nil
+		server.SetAnswerObserver(func(name string, ips []net.IP) {
+			o := observation{name: name}
+			for _, ip := range ips {
+				o.ips = append(o.ips, ip.String())
+			}
+			seen = append(seen, o)
+		})
+	})
+
+	query := func(name string, qtype uint16) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion(name, qtype)
+		server.handler.addAnswers(m)
+		return m
+	}
+
+	ginkgo.It("reports every IPv4 address of an upstream A answer", func() {
+		m := query("allowed.example.", dns.TypeA)
+		gomega.Expect(m.Answer).To(gomega.HaveLen(2))
+		gomega.Expect(seen).To(gomega.Equal([]observation{
+			{name: "allowed.example", ips: []string{"192.0.2.10", "192.0.2.11"}},
+		}))
+	})
+
+	ginkgo.It("reports every IPv6 address of an upstream AAAA answer", func() {
+		m := query("allowed.example.", dns.TypeAAAA)
+		gomega.Expect(m.Answer).To(gomega.HaveLen(1))
+		gomega.Expect(seen).To(gomega.Equal([]observation{
+			{name: "allowed.example", ips: []string{"2001:db8::10"}},
+		}))
+	})
+
+	ginkgo.It("reports nothing for a name that does not resolve", func() {
+		m := query("missing.example.", dns.TypeA)
+		gomega.Expect(m.Rcode).To(gomega.Equal(dns.RcodeNameError))
+		gomega.Expect(seen).To(gomega.BeEmpty())
+	})
+
+	// The filter observer keeps its own record of answers (for the domain
+	// blocklist and connection labels); installing an answer observer must
+	// not replace it. The filter observer stores the name lowercased, the
+	// answer observer gets it as the guest asked.
+	ginkgo.It("reports answers to both the filter observer and the answer observer", func() {
+		upstream := &mockdns.Resolver{
+			Zones: map[string]mockdns.Zone{
+				"mixed.example.": {A: []string{"192.0.2.20"}},
+			},
+		}
+		observer := filter.NewFilterObserver(100)
+		withObserver, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream, nil, observer)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		var names []string
+		withObserver.SetAnswerObserver(func(name string, _ []net.IP) {
+			names = append(names, name)
+		})
+
+		r := new(dns.Msg)
+		r.SetQuestion("Mixed.Example.", dns.TypeA)
+		m := withObserver.handler.respond(r, dns.MaxMsgSize)
+
+		gomega.Expect(m.Answer).To(gomega.HaveLen(1))
+		gomega.Expect(names).To(gomega.Equal([]string{"Mixed.Example"}))
+		gomega.Expect(observer.LookupDomain("192.0.2.20")).To(gomega.Equal("mixed.example"))
+	})
+})
+
+var _ = ginkgo.Describe("filter observer recording", func() {
+	ginkgo.It("records an allowed query once even when the upstream lookup fails", func() {
+		observer := filter.NewFilterObserver(100)
+		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, &failingResolver{err: errors.New("timeout")}, nil, observer)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		for _, qtype := range []uint16{dns.TypeA, dns.TypeTXT} {
+			m := new(dns.Msg)
+			m.SetQuestion("Fails.Example.", qtype)
+			server.handler.addAnswers(m)
+		}
+
+		queries := observer.GetDNSQueries("allowed")
+		gomega.Expect(queries).To(gomega.HaveLen(1))
+		gomega.Expect(queries[0].Domain).To(gomega.Equal("fails.example"))
+		gomega.Expect(queries[0].Count).To(gomega.Equal(int64(2)))
+	})
+
+	ginkgo.It("records a successful query once", func() {
+		observer := filter.NewFilterObserver(100)
+		upstream := &addressOnlyResolver{ips: []net.IPAddr{{IP: net.ParseIP("203.0.113.7")}}}
+		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream, nil, observer)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		m := new(dns.Msg)
+		m.SetQuestion("ok.example.", dns.TypeA)
+		server.handler.addAnswers(m)
+
+		queries := observer.GetDNSQueries("allowed")
+		gomega.Expect(queries).To(gomega.HaveLen(1))
+		gomega.Expect(queries[0].Count).To(gomega.Equal(int64(1)))
+	})
+})
+
+// Local zone answers are real answers the guest connects to, so the
+// filter observer must learn them too: otherwise a TLS connection to a
+// local name fails the SNI check and a domain block on it never applies.
+// The embedder's answer observer only sees upstream answers.
+var _ = ginkgo.Describe("local zone answers", func() {
+	ginkgo.It("records them in the filter observer only", func() {
+		observer := filter.NewFilterObserver(100)
+		zones := []types.Zone{{
+			Name:    "corp.internal.",
+			Records: []types.Record{{Name: "api", IP: net.ParseIP("10.20.30.40")}},
+		}}
+		server, err := NewWithUpstreamResolver(nil, nil, zones, &failingResolver{err: errors.New("unused")}, nil, observer)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+		called := false
+		server.SetAnswerObserver(func(string, []net.IP) { called = true })
+
+		r := new(dns.Msg)
+		r.SetQuestion("API.corp.internal.", dns.TypeA)
+		m := server.handler.respond(r, dns.MaxMsgSize)
+
+		gomega.Expect(m.Answer).To(gomega.HaveLen(1))
+		gomega.Expect(observer.ResolvedTo("api.corp.internal", "10.20.30.40")).To(gomega.BeTrue())
+		gomega.Expect(observer.LookupDomain("10.20.30.40")).To(gomega.Equal("api.corp.internal"))
+		gomega.Expect(called).To(gomega.BeFalse())
+	})
+})
+
+var _ = ginkgo.Describe("recorded answers", func() {
+	// A local record with an IPv6 address has no A form. Answering an A
+	// query with it sent 0.0.0.0, and the observer recorded an address the
+	// guest never received; the name gets no A answer instead.
+	ginkgo.It("does not answer or record an IPv6 local record for an A query", func() {
+		observer := filter.NewFilterObserver(100)
+		zones := []types.Zone{{
+			Name:    "corp.internal.",
+			Records: []types.Record{{Name: "v6", IP: net.ParseIP("fd00::1")}},
+		}}
+		server, err := NewWithUpstreamResolver(nil, nil, zones, &failingResolver{err: errors.New("unused")}, nil, observer)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+		r := new(dns.Msg)
+		r.SetQuestion("v6.corp.internal.", dns.TypeA)
+		m := server.handler.respond(r, dns.MaxMsgSize)
+
+		gomega.Expect(m.Rcode).To(gomega.Equal(dns.RcodeSuccess))
+		gomega.Expect(m.Answer).To(gomega.BeEmpty())
+		gomega.Expect(observer.LookupDomain("fd00::1")).To(gomega.BeEmpty())
+	})
+
+	// Only addresses that reach the guest are recorded: a UDP reply without
+	// EDNS0 is truncated to 512 bytes, and the addresses cut from it must
+	// not pass the SNI check without a host lookup.
+	ginkgo.It("records only the addresses left after truncation", func() {
+		var addrs []string
+		for i := 1; i <= 40; i++ {
+			addrs = append(addrs, fmt.Sprintf("2001:db8::%x", i))
+		}
+		upstream := &mockdns.Resolver{
+			Zones: map[string]mockdns.Zone{"many.example.": {AAAA: addrs}},
+		}
+		observer := filter.NewFilterObserver(100)
+		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream, nil, observer)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+		r := new(dns.Msg)
+		r.SetQuestion("many.example.", dns.TypeAAAA)
+		m := server.handler.respond(r, dns.MinMsgSize)
+
+		gomega.Expect(m.Truncated).To(gomega.BeTrue())
+		gomega.Expect(m.Answer).NotTo(gomega.BeEmpty())
+		gomega.Expect(len(m.Answer)).To(gomega.BeNumerically("<", len(addrs)))
+		sent := map[string]bool{}
+		for _, rr := range m.Answer {
+			sent[rr.(*dns.AAAA).AAAA.String()] = true
+		}
+		for _, a := range addrs {
+			gomega.Expect(observer.ResolvedTo("many.example", net.ParseIP(a).String())).To(gomega.Equal(sent[net.ParseIP(a).String()]), a)
+		}
+	})
+})
+
+// requireNXDOMAIN checks that a lookup failed because the name does not
+// exist (NXDOMAIN), not for another reason such as SERVFAIL.
+func requireNXDOMAIN(t *testing.T, err error, msgAndArgs ...interface{}) {
+	t.Helper()
+	var dnsErr *net.DNSError
+	require.ErrorAs(t, err, &dnsErr, msgAndArgs...)
+	require.True(t, dnsErr.IsNotFound, append([]interface{}{"want NXDOMAIN, got %v"}, err)...)
+}
+
+// A/AAAA records that reach the guest through raw forwarding (an ANY query,
+// for example) are reported to DNSObserver like typed answers are.
+func TestDNSObserverSeesRawForwardedAddresses(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	upstreamSrv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		hdr := func(rrtype uint16) dns.RR_Header {
+			return dns.RR_Header{Name: "Any.Example.", Rrtype: rrtype, Class: dns.ClassINET, Ttl: 60}
+		}
+		m.Answer = append(m.Answer,
+			&dns.A{Hdr: hdr(dns.TypeA), A: net.ParseIP("192.0.2.20").To4()},
+			&dns.AAAA{Hdr: hdr(dns.TypeAAAA), AAAA: net.ParseIP("2001:db8::20")},
+			&dns.TXT{Hdr: hdr(dns.TypeTXT), Txt: []string{"not an address"}},
+		)
+		_ = w.WriteMsg(m)
+	})}
+	go func() { _ = upstreamSrv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = upstreamSrv.Shutdown() })
+
+	server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, &failingResolver{err: errors.New("unused")}, nil, nil)
+	require.NoError(t, err)
+	server.handler.nameservers = func() []string { return []string{pc.LocalAddr().String()} }
+	var names []string
+	var ips []string
+	server.SetAnswerObserver(func(name string, answered []net.IP) {
+		names = append(names, name)
+		for _, ip := range answered {
+			ips = append(ips, ip.String())
+		}
+	})
+
+	m := new(dns.Msg)
+	m.SetQuestion("any.example.", dns.TypeANY)
+	server.handler.addAnswers(m)
+
+	require.Len(t, m.Answer, 3)
+	require.Equal(t, []string{"any.example"}, names, "one call per name, without the trailing dot")
+	require.ElementsMatch(t, []string{"192.0.2.20", "2001:db8::20"}, ips)
 }

@@ -93,6 +93,9 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
 	}
 	mux, err := addServices(configuration, stack, ipPool, portsForwarder)
 	if err != nil {
+		// The caller gets no VirtualNetwork to close, so release the host
+		// ports the forwards opened here, or a retry could not bind them.
+		_ = portsForwarder.Close()
 		return nil, fmt.Errorf("cannot add network services: %w", err)
 	}
 
@@ -175,14 +178,16 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
 func createPortsForwarder(configuration *types.Configuration, s *stack.Stack) (*forwarder.PortsForwarder, error) {
 	fw := forwarder.NewPortsForwarder(s)
 	for local, remote := range configuration.Forwards {
+		var err error
 		if strings.HasPrefix(local, "udp:") {
-			if err := fw.Expose(types.UDP, strings.TrimPrefix(local, "udp:"), remote); err != nil {
-				return nil, err
-			}
+			err = fw.Expose(types.UDP, strings.TrimPrefix(local, "udp:"), remote)
 		} else {
-			if err := fw.Expose(types.TCP, local, remote); err != nil {
-				return nil, err
-			}
+			err = fw.Expose(types.TCP, local, remote)
+		}
+		if err != nil {
+			// Release the forwards already opened.
+			_ = fw.Close()
+			return nil, err
 		}
 	}
 	return fw, nil

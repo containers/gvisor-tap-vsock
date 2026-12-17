@@ -80,6 +80,14 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote 
 	f.proxiesLock.Lock()
 	defer f.proxiesLock.Unlock()
 
+	// The proxies below dial into the stack from their own goroutines, and a
+	// connection accepted just before Close can still dial after it. They use
+	// this copy, so Close clearing f.stack cannot hand them a nil stack.
+	s := f.stack
+	if s == nil {
+		return errForwarderClosed
+	}
+
 	if _, ok := f.proxies[key(protocol, local)]; ok {
 		return fmt.Errorf("proxy already running for %s on %s", protocol, local)
 	}
@@ -125,30 +133,20 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote 
 				return fmt.Errorf("remote uri must contain a path to a socket file")
 			}
 
-			// captured and used by dialFn
-			var sshForward *sshclient.SSHForward
-			var connLock sync.Mutex
-
-			dialFn = func(ctx context.Context, _, _ string) (net.Conn, error) {
-				connLock.Lock()
-				defer connLock.Unlock()
-
-				if sshForward == nil {
-					client, err := sshclient.CreateSSHForwardPassphrase(ctx, &url.URL{}, remoteURI, sshkeypath, passphrase, &gonetDialer{f.stack})
+			tunnel := &sshTunnel{
+				create: func(ctx context.Context) (sshTunnelClient, error) {
+					client, err := sshclient.CreateSSHForwardPassphrase(ctx, &url.URL{}, remoteURI, sshkeypath, passphrase, &gonetDialer{s})
 					if err != nil {
+						// Return a nil interface, not a nil *SSHForward.
 						return nil, err
 					}
-					sshForward = client
-				}
-
-				return sshForward.Tunnel(ctx)
+					return client, nil
+				},
 			}
-
-			cleanup = func() {
-				if sshForward != nil {
-					sshForward.Close()
-				}
+			dialFn = func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return tunnel.dial(ctx)
 			}
+			cleanup = tunnel.close
 
 		case "tcp": // unix-to-tcp proxy
 			// build address
@@ -158,7 +156,7 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote 
 			}
 
 			dialFn = func(ctx context.Context, _, _ string) (conn net.Conn, e error) {
-				return gonet.DialContextTCP(ctx, f.stack, address, ipv4.ProtocolNumber)
+				return gonet.DialContextTCP(ctx, s, address, ipv4.ProtocolNumber)
 			}
 
 		default:
@@ -219,7 +217,7 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote 
 			if a, ok := from.(*net.UDPAddr); ok {
 				bindAddr = SourceBindAddr(a.IP, a.Port)
 			}
-			return gonet.DialUDP(f.stack, bindAddr, &address, ipv4.ProtocolNumber)
+			return gonet.DialUDP(s, bindAddr, &address, ipv4.ProtocolNumber)
 		})
 		if err != nil {
 			return err
@@ -247,7 +245,7 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote 
 						bindAddr = *b
 					}
 				}
-				return gonet.DialTCPWithBind(ctx, f.stack, bindAddr, address, ipv4.ProtocolNumber)
+				return gonet.DialTCPWithBind(ctx, s, bindAddr, address, ipv4.ProtocolNumber)
 			},
 		})
 		if err := p.Start(); err != nil {
@@ -441,4 +439,69 @@ func tcpipAddress(nicID tcpip.NICID, remote string) (address tcpip.FullAddress, 
 	}
 
 	return address, err
+}
+
+// sshTunnelClient is the part of *sshclient.SSHForward that sshTunnel uses.
+type sshTunnelClient interface {
+	Tunnel(ctx context.Context) (sshclient.CloseWriteConn, error)
+	Close()
+}
+
+// sshTunnel owns the SSH client of one unix-to-unix forward. The client is
+// created on the first connection and shared by later ones. After close, no
+// client is created, and a client whose creation was already under way is
+// closed as soon as it is ready, so none outlives the forward.
+type sshTunnel struct {
+	create func(ctx context.Context) (sshTunnelClient, error)
+
+	// dialMu serializes connections, so only one client is created. close
+	// does not take it, so it never waits for a slow SSH handshake.
+	dialMu sync.Mutex
+
+	mu     sync.Mutex // guards client and closed
+	client sshTunnelClient
+	closed bool
+}
+
+var errForwarderClosed = errors.New("ports forwarder is closed")
+
+func (t *sshTunnel) dial(ctx context.Context) (net.Conn, error) {
+	t.dialMu.Lock()
+	defer t.dialMu.Unlock()
+
+	t.mu.Lock()
+	client, closed := t.client, t.closed
+	t.mu.Unlock()
+	if closed {
+		return nil, errForwarderClosed
+	}
+
+	if client == nil {
+		created, err := t.create(ctx)
+		if err != nil {
+			return nil, err
+		}
+		t.mu.Lock()
+		if t.closed {
+			t.mu.Unlock()
+			created.Close()
+			return nil, errForwarderClosed
+		}
+		t.client = created
+		t.mu.Unlock()
+		client = created
+	}
+
+	return client.Tunnel(ctx)
+}
+
+func (t *sshTunnel) close() {
+	t.mu.Lock()
+	client := t.client
+	t.client = nil
+	t.closed = true
+	t.mu.Unlock()
+	if client != nil {
+		client.Close()
+	}
 }
