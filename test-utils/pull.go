@@ -75,6 +75,10 @@ func Decompress(localPath string) (string, error) {
 	} else {
 		err = decompressGZ(localPath, uncompressedFileWriter)
 	}
+	// the image is only complete once it has been closed without error
+	if closeErr := uncompressedFileWriter.Close(); err == nil {
+		err = closeErr
+	}
 
 	if err != nil {
 		return "", err
@@ -87,16 +91,12 @@ func Decompress(localPath string) (string, error) {
 // depends on xz: not pre-installed on mac, so it becomes a brew dependency
 func decompressXZ(src string, output io.Writer) error {
 	cmd := exec.Command("xzcat", "-T0", "-k", src)
-	stdOut, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
+	// Run only returns once all of xzcat's output has been written to
+	// output, and reports write errors. With StdoutPipe and a separate copy,
+	// Run could close the pipe while data was still unread, truncating the
+	// image without an error.
+	cmd.Stdout = output
 	cmd.Stderr = os.Stderr
-	go func() {
-		if _, err := io.Copy(output, stdOut); err != nil {
-			logrus.Error(err)
-		}
-	}()
 	return cmd.Run()
 }
 
