@@ -3,6 +3,7 @@ package tap
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/notification"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
@@ -19,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -26,6 +29,8 @@ type VirtualDevice interface {
 	DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer)
 	LinkAddress() tcpip.LinkAddress
 	IP() string
+	IPv6() string
+	SubnetIPv6() string
 }
 
 type NetworkSwitch interface {
@@ -131,7 +136,7 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
 	if size < 0 {
 		return fmt.Errorf("packet size out of range")
 	}
-	if dst == header.EthernetBroadcastAddress {
+	if dst == header.EthernetBroadcastAddress || header.IsMulticastEthernetAddress(dst) {
 		e.camLock.RLock()
 		srcID, ok := e.cam[src]
 		if !ok {
@@ -317,6 +322,22 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
 		})
 	}
 
+	if eth.Type() == ipv6.ProtocolNumber && len(buf) >= header.EthernetMinimumSize+header.IPv6MinimumSize {
+		networkLayer := header.IPv6(buf[header.EthernetMinimumSize:])
+		// Guard against a lying PayloadLength: networkLayer.Payload() slices
+		// using that field and would panic if it exceeds the frame we received.
+		if networkLayer.TransportProtocol() == header.ICMPv6ProtocolNumber &&
+			int(networkLayer.PayloadLength()) <= len(networkLayer)-header.IPv6MinimumSize {
+			payload := networkLayer.Payload()
+			if len(payload) >= header.ICMPv6MinimumSize {
+				transportLayer := header.ICMPv6(payload)
+				if transportLayer.Type() == header.ICMPv6RouterSolicit && validRouterSolicitation(networkLayer, transportLayer) {
+					e.sendRouterAdvertisement(eth.SourceAddress())
+				}
+			}
+		}
+	}
+
 	if eth.DestinationAddress() != e.gateway.LinkAddress() {
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: buffer.MakeWithData(buf),
@@ -326,7 +347,10 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
 		}
 		pkt.DecRef()
 	}
-	if eth.DestinationAddress() == e.gateway.LinkAddress() || eth.DestinationAddress() == header.EthernetBroadcastAddress {
+	if eth.DestinationAddress() == e.gateway.LinkAddress() ||
+		eth.DestinationAddress() == header.EthernetBroadcastAddress ||
+		header.IsMulticastEthernetAddress(eth.DestinationAddress()) {
+
 		data := buffer.MakeWithData(buf)
 		data.TrimFront(header.EthernetMinimumSize)
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
@@ -337,6 +361,109 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
 	}
 
 	atomic.AddUint64(&e.Received, uint64(len(buf)))
+}
+
+const (
+	// RouterAdvertisementInterval is how often the gateway sends unsolicited
+	// Router Advertisements when IPv6 is enabled (RFC 4861 Section 6.2.4).
+	// Guests usually send a Router Solicitation only when their interface
+	// comes up, so without them the default route would expire.
+	RouterAdvertisementInterval = 200 * time.Second
+
+	// routerLifetime is the advertised default router lifetime in seconds,
+	// the RFC 4861 default of 3 times MaxRtrAdvInterval (600 seconds). It
+	// covers several missed advertisements.
+	routerLifetime = 1800
+)
+
+// validRouterSolicitation reports whether the Router Solicitation msg carried
+// by ip passes the validity checks of RFC 4861 Section 6.1.1 that can be done
+// without parsing its options.
+func validRouterSolicitation(ip header.IPv6, msg header.ICMPv6) bool {
+	if ip.HopLimit() != header.NDPHopLimit || msg.Code() != 0 || len(msg) < header.ICMPv6HeaderSize+header.NDPRSMinimumSize {
+		return false
+	}
+	return header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+		Header: msg,
+		Src:    ip.SourceAddress(),
+		Dst:    ip.DestinationAddress(),
+	}) == msg.Checksum()
+}
+
+// allNodesLinkAddress is the Ethernet address of the IPv6 all-nodes group.
+var allNodesLinkAddress = header.EthernetAddressFromMulticastIPv6Address(header.IPv6AllNodesMulticastAddress)
+
+// routerAdvertisement returns the gateway's Router Advertisement for the dst
+// link address, or nil when the gateway has no IPv6 address.
+func (e *Switch) routerAdvertisement(dst tcpip.LinkAddress) (*stack.PacketBuffer, error) {
+	if e.gateway.IPv6() == "" {
+		return nil, nil
+	}
+	// RFC 4861: Source Address MUST be the link-local address assigned to the interface from which this message is sent
+	linkLocalAddr := tcpip.AddrFrom16Slice(
+		net.ParseIP("fe80::1").To16(),
+	)
+	ndpOpts := header.NDPOptionsSerializer{
+		header.NDPSourceLinkLayerAddressOption(e.gateway.LinkAddress()),
+	}
+	if subnetIPv6 := e.gateway.SubnetIPv6(); subnetIPv6 != "" {
+		_, ipnet, err := net.ParseCIDR(subnetIPv6)
+		if err == nil {
+			prefixLen, _ := ipnet.Mask.Size()
+			ndpOpts = append(
+				ndpOpts,
+				makePrefixInfo(
+					uint8(prefixLen), //nolint:gosec
+					ipnet.IP.To16(),
+					86400,
+					14400,
+				),
+			)
+		}
+	}
+	return raBuf(
+		e.gateway.LinkAddress(),
+		dst,
+		linkLocalAddr,
+		routerLifetime,
+		true,
+		true,
+		0,
+		ndpOpts,
+	)
+}
+
+// sendRouterAdvertisement sends the gateway's Router Advertisement to the dst
+// link address. It does nothing when the gateway has no IPv6 address.
+func (e *Switch) sendRouterAdvertisement(dst tcpip.LinkAddress) {
+	routerAdvertisement, err := e.routerAdvertisement(dst)
+	if err != nil {
+		log.Error(err)
+		return
+	}
+	if routerAdvertisement == nil {
+		return
+	}
+	defer routerAdvertisement.DecRef()
+	if err := e.tx(routerAdvertisement); err != nil {
+		log.Error(err)
+	}
+}
+
+// AdvertiseRouter sends an unsolicited Router Advertisement to all the
+// connected guests every interval until ctx is done. It does nothing when the
+// gateway has no IPv6 address.
+func (e *Switch) AdvertiseRouter(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			e.sendRouterAdvertisement(allNodesLinkAddress)
+		}
+	}
 }
 
 func protocolImplementation(protocol types.Protocol) protocol {
@@ -354,4 +481,27 @@ func protocolImplementation(protocol types.Protocol) protocol {
 
 func (e *Switch) SetNotificationSender(notificationSender *notification.NotificationSender) {
 	e.notificationSender = notificationSender
+}
+
+// makePrefixInfo creates an NDP Prefix Information option per RFC 4861 section 4.6.2.
+// Layout (30 bytes after type/length header):
+//   - [0]:     Prefix Length (bits)
+//   - [1]:     Flags: bit 7 = OnLink (L), bit 6 = Autonomous (A)
+//   - [2:6]:   Valid Lifetime (seconds, big-endian)
+//   - [6:10]:  Preferred Lifetime (seconds, big-endian)
+//   - [10:14]: Reserved
+//   - [14:30]: Prefix (16 bytes IPv6 address)
+func makePrefixInfo(prefixLen uint8, prefix []byte, validLifetime, preferredLifetime uint32) header.NDPPrefixInformation {
+	buf := [30]byte{}
+	buf[0] = prefixLen
+	buf[1] = 1 << 7 // OnLink=1
+	if prefixLen == 64 {
+		// SLAAC on Ethernet needs a /64 prefix (RFC 4862, RFC 2464).
+		// Other lengths still get addresses through DHCPv6.
+		buf[1] |= 1 << 6 // Autonomous=1
+	}
+	binary.BigEndian.PutUint32(buf[2:], validLifetime)
+	binary.BigEndian.PutUint32(buf[6:], preferredLifetime)
+	copy(buf[14:], prefix)
+	return header.NDPPrefixInformation(buf[:])
 }

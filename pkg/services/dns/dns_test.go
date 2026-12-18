@@ -15,6 +15,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	log "github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -815,6 +816,41 @@ type ARecord struct {
 	expectedIPs []string
 }
 
+func TestDefaultIPAddressFamily(t *testing.T) {
+	tests := []struct {
+		name        string
+		defaultIP   net.IP
+		qtype       uint16
+		wantAnswers int // number of RRs expected in the answer section
+		wantRRType  uint16
+	}{
+		{"IPv4 default answers A", net.ParseIP("192.168.0.1"), dns.TypeA, 1, dns.TypeA},
+		{"IPv4 default gives NODATA for AAAA", net.ParseIP("192.168.0.1"), dns.TypeAAAA, 0, 0},
+		{"IPv6 default answers AAAA", net.ParseIP("fd00::1"), dns.TypeAAAA, 1, dns.TypeAAAA},
+		{"IPv6 default gives NODATA for A", net.ParseIP("fd00::1"), dns.TypeA, 0, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, err := New(nil, nil, []types.Zone{{
+				Name:      "internal.",
+				DefaultIP: tt.defaultIP,
+			}})
+			require.NoError(t, err)
+
+			m := new(dns.Msg)
+			q := dns.Question{Name: "anything.internal.", Qtype: tt.qtype, Qclass: dns.ClassINET}
+
+			// The name exists (default IP), so the zone must claim the query.
+			require.True(t, server.handler.addLocalAnswers(m, q))
+			require.Len(t, m.Answer, tt.wantAnswers)
+			if tt.wantAnswers > 0 {
+				require.Equal(t, tt.wantRRType, m.Answer[0].Header().Rrtype)
+			}
+		})
+	}
+}
+
 func TestDNS(t *testing.T) {
 	log.Infof("starting test DNS servers")
 
@@ -892,4 +928,85 @@ func startDNSServer(upstream upstreamResolver) (string, func(), error) {
 		udpConn.Close()
 		tcpLn.Close()
 	}, nil
+}
+
+func TestWithConnsSharesZones(t *testing.T) {
+	server, err := New(nil, nil, []types.Zone{})
+	require.NoError(t, err)
+	other := server.WithConns(nil, nil)
+
+	// A zone added through the management API of the first server must be
+	// visible to queries served by the other one.
+	require.NoError(t, server.addZone(types.Zone{
+		Name:    "added.",
+		Records: []types.Record{{Name: "host", IP: net.ParseIP("192.168.127.5")}},
+	}))
+
+	m := new(dns.Msg)
+	q := dns.Question{Name: "host.added.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	require.True(t, other.handler.addLocalAnswers(m, q))
+	require.Len(t, m.Answer, 1)
+}
+
+func TestRecordAddressFamily(t *testing.T) {
+	server, err := New(nil, nil, []types.Zone{{
+		Name: "containers.internal.",
+		Records: []types.Record{
+			// Same name for both families, IPv4 first, as gvproxy
+			// publishes the gateway records when IPv6 is enabled.
+			{Name: "gateway", IP: net.ParseIP("192.168.127.1")},
+			{Name: "host", IP: net.ParseIP("192.168.127.254")},
+			{Name: "gateway", IP: net.ParseIP("fd00::1")},
+		},
+	}})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		qtype  uint16
+		answer string // empty for NODATA
+	}{
+		{"gateway.containers.internal.", dns.TypeA, "192.168.127.1"},
+		{"gateway.containers.internal.", dns.TypeAAAA, "fd00::1"},
+		{"host.containers.internal.", dns.TypeA, "192.168.127.254"},
+		{"host.containers.internal.", dns.TypeAAAA, ""},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s %s", tt.name, dns.TypeToString[tt.qtype]), func(t *testing.T) {
+			m := new(dns.Msg)
+			q := dns.Question{Name: tt.name, Qtype: tt.qtype, Qclass: dns.ClassINET}
+			require.True(t, server.handler.addLocalAnswers(m, q))
+			assert.Equal(t, dns.RcodeSuccess, m.Rcode)
+			if tt.answer == "" {
+				assert.Empty(t, m.Answer)
+				return
+			}
+			require.Len(t, m.Answer, 1)
+			switch rr := m.Answer[0].(type) {
+			case *dns.A:
+				assert.Equal(t, tt.answer, rr.A.String())
+			case *dns.AAAA:
+				assert.Equal(t, tt.answer, rr.AAAA.String())
+			default:
+				t.Fatalf("unexpected answer %v", rr)
+			}
+		})
+	}
+}
+
+func TestRegexpRecordWithoutIPUsesDefaultIP(t *testing.T) {
+	// A record can match by regexp without an IP of its own; the zone's
+	// default IP then answers for the names it matches.
+	server, err := New(nil, nil, []types.Zone{{
+		Name:      "internal.",
+		DefaultIP: net.ParseIP("192.168.0.1"),
+		Records:   []types.Record{{Name: "wildcard", Regexp: regexp.MustCompile(".*")}},
+	}})
+	require.NoError(t, err)
+
+	m := new(dns.Msg)
+	q := dns.Question{Name: "anything.internal.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	require.True(t, server.handler.addLocalAnswers(m, q))
+	require.Len(t, m.Answer, 1)
+	assert.Equal(t, "192.168.0.1", m.Answer[0].(*dns.A).A.String())
 }

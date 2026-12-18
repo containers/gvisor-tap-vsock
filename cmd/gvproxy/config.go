@@ -34,6 +34,9 @@ type GvproxyArgs struct {
 	bootFileName       string
 	deviceIP           string
 	hostIP             string
+	enableIPv6         bool
+	gatewayIPv6        string
+	subnetIPv6         string
 	vpnkitSocket       string
 	qemuSocket         string
 	bessSocket         string
@@ -128,6 +131,9 @@ func GvproxyArgParse(flagSet *flag.FlagSet, args *GvproxyArgs, argv []string) (*
 	flagSet.StringVar(&args.deviceIP, "deviceIP", "", "Device IP address, default is second usable address of subnet")
 	flagSet.StringVar(&args.hostIP, "hostIP", "", "Host IP address, default is last usable address of subnet")
 	flagSet.StringVar(&args.bootFileName, "dhcp-boot-file-name", "", "Boot File Name that will be passed via DHCP")
+	flagSet.BoolVar(&args.enableIPv6, "enable-ipv6", false, "Enable IPv6 support in the virtual network (disabled by default)")
+	flagSet.StringVar(&args.gatewayIPv6, "gatewayIPv6", "", "IPv6 gateway address, default is first usable address of the IPv6 subnet (only used with -enable-ipv6)")
+	flagSet.StringVar(&args.subnetIPv6, "subnetIPv6", "", "IPv6 subnet in CIDR format, default is fd00::/64 (only used with -enable-ipv6)")
 	flagSet.StringVar(&args.vpnkitSocket, "listen-vpnkit", "", "VPNKit socket to be used by Hyperkit")
 	flagSet.StringVar(&args.qemuSocket, "listen-qemu", "", "Socket to be used by Qemu")
 	flagSet.StringVar(&args.bessSocket, "listen-bess", "", "unixpacket socket to be used by Bess-compatible applications")
@@ -252,6 +258,65 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string) 
 	if config.Stack.GatewayMacAddress == "" {
 		config.Stack.GatewayMacAddress = "5a:94:ef:e4:0c:dd"
 	}
+
+	// IPv6 is opt-in. When enabled (via --enable-ipv6 or enableIPv6 in the
+	// config file), fill in defaults for any unset IPv6 fields and validate
+	// them. When disabled, all IPv6 fields are left empty so the rest of the
+	// stack stays IPv4-only.
+	if args.enableIPv6 {
+		config.Stack.EnableIPv6 = true
+	}
+	if config.Stack.EnableIPv6 {
+		if config.Stack.SubnetIPv6 == "" {
+			config.Stack.SubnetIPv6 = args.subnetIPv6
+		}
+		if config.Stack.SubnetIPv6 == "" {
+			config.Stack.SubnetIPv6 = "fd00::/64"
+		}
+		subnetIP, subnetIPv6, err := net.ParseCIDR(config.Stack.SubnetIPv6)
+		if err != nil {
+			return config, fmt.Errorf("failed to parse IPv6 subnet: %w", err)
+		}
+		if subnetIP.To4() != nil {
+			return config, fmt.Errorf("IPv6 subnet must not be an IPv4 CIDR: %q", config.Stack.SubnetIPv6)
+		}
+
+		if config.Stack.GatewayIPv6 == "" {
+			config.Stack.GatewayIPv6 = args.gatewayIPv6
+		}
+		if config.Stack.GatewayIPv6 == "" {
+			// Like the IPv4 gateway, default to the address after the
+			// subnet address: fd00::1 for the default fd00::/64. IPv6
+			// has no broadcast address, so unlike getFirstUsableIPFromSubnet
+			// this does not ask for room for one.
+			prefix, err := netip.ParsePrefix(config.Stack.SubnetIPv6)
+			if err != nil {
+				return config, fmt.Errorf("failed to parse IPv6 subnet: %w", err)
+			}
+			gateway := prefix.Masked().Addr().Next()
+			if !prefix.Contains(gateway) {
+				return config, fmt.Errorf("IPv6 subnet too small for a gateway address: %q", config.Stack.SubnetIPv6)
+			}
+			config.Stack.GatewayIPv6 = gateway.String()
+		}
+		gatewayIPv6 := net.ParseIP(config.Stack.GatewayIPv6)
+		if gatewayIPv6 == nil {
+			return config, fmt.Errorf("failed to parse IPv6 gateway address: %q", config.Stack.GatewayIPv6)
+		}
+		if gatewayIPv6.To4() != nil {
+			return config, fmt.Errorf("IPv6 gateway address must not be an IPv4 address: %q", config.Stack.GatewayIPv6)
+		}
+		// The gateway address gets the subnet's prefix length, so it must
+		// be inside the subnet for the on-link route to match.
+		if !subnetIPv6.Contains(gatewayIPv6) {
+			return config, fmt.Errorf("IPv6 gateway address %q is not in IPv6 subnet %q", config.Stack.GatewayIPv6, config.Stack.SubnetIPv6)
+		}
+		if !hasGuestAddress(config.Stack.SubnetIPv6, config.Stack.GatewayIPv6) {
+			return config, fmt.Errorf("IPv6 subnet %q has no address left for a guest after the gateway %q", config.Stack.SubnetIPv6, config.Stack.GatewayIPv6)
+		}
+	} else if args.gatewayIPv6 != "" || args.subnetIPv6 != "" {
+		log.Warnf("ignoring -gatewayIPv6/-subnetIPv6 because IPv6 is not enabled; pass -enable-ipv6 to use them")
+	}
 	if len(config.Stack.NAT) == 0 {
 		config.Stack.NAT = map[string]string{
 			config.Stack.HostIP: "127.0.0.1",
@@ -316,6 +381,12 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string) 
 	}
 	if args.bootFileName != "" {
 		config.Stack.BootFileName = args.bootFileName
+	}
+
+	// IPv6 requires links to carry 1280-byte packets (RFC 8200 Section 5);
+	// gvisor does not send IPv6 at all on a smaller MTU.
+	if config.Stack.EnableIPv6 && config.Stack.MTU < 1280 {
+		return config, fmt.Errorf("IPv6 needs an MTU of at least 1280, got %d", config.Stack.MTU)
 	}
 
 	// Make sure the qemu socket provided is valid syntax
@@ -394,34 +465,39 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string) 
 
 		config.Stack.CaptureFile = args.pcapFile
 
+		// internalZoneRecords returns the gateway/host records for a
+		// containers/docker internal DNS zone. The gateway AAAA record is
+		// only added when IPv6 is enabled.
+		internalZoneRecords := func() []types.Record {
+			records := []types.Record{
+				{
+					Name: gateway,
+					IP:   net.ParseIP(config.Stack.GatewayIP),
+				},
+				{
+					Name: host,
+					IP:   net.ParseIP(config.Stack.HostIP),
+				},
+			}
+			if config.Stack.EnableIPv6 {
+				records = append(records, types.Record{
+					Name: gateway,
+					IP:   net.ParseIP(config.Stack.GatewayIPv6),
+				})
+			}
+			return records
+		}
+
 		config.Stack.DNS = []types.Zone{
 			{
 				Name:      "containers.internal.",
 				Protected: true,
-				Records: []types.Record{
-					{
-						Name: gateway,
-						IP:   net.ParseIP(config.Stack.GatewayIP),
-					},
-					{
-						Name: host,
-						IP:   net.ParseIP(config.Stack.HostIP),
-					},
-				},
+				Records:   internalZoneRecords(),
 			},
 			{
 				Name:      "docker.internal.",
 				Protected: true,
-				Records: []types.Record{
-					{
-						Name: gateway,
-						IP:   net.ParseIP(config.Stack.GatewayIP),
-					},
-					{
-						Name: host,
-						IP:   net.ParseIP(config.Stack.HostIP),
-					},
-				},
+				Records:   internalZoneRecords(),
 			},
 		}
 		config.Stack.DNSSearchDomains = searchDomains()
@@ -545,4 +621,30 @@ func validateConfigIPs(config types.Configuration) error {
 	}
 
 	return nil
+}
+
+// hasGuestAddress reports whether the DHCPv6 pool of subnet has an address
+// left for a guest once gateway is reserved. The pool hands out the
+// addresses after the subnet address in order, and the gateway takes at
+// most one of them, so checking the first two is enough.
+func hasGuestAddress(subnet, gateway string) bool {
+	prefix, err := netip.ParsePrefix(subnet)
+	if err != nil {
+		return false
+	}
+	gw, err := netip.ParseAddr(gateway)
+	if err != nil {
+		return false
+	}
+	addr := prefix.Masked().Addr().Next()
+	for range 2 {
+		if !prefix.Contains(addr) {
+			return false
+		}
+		if addr != gw {
+			return true
+		}
+		addr = addr.Next()
+	}
+	return false
 }

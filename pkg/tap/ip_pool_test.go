@@ -41,8 +41,9 @@ func TestIPPool(t *testing.T) {
 }
 
 func TestIPPoolExhaustion(t *testing.T) {
-	// /30 subnet has only 4 IPs: network, 2 usable hosts, broadcast
-	// After skipping network address, we have 3 assignable IPs
+	// /30 subnet has only 4 IPs: network, 2 usable hosts, broadcast.
+	// After skipping the network (.0) and broadcast (.3) addresses, we have
+	// 2 assignable host IPs.
 	pool, err := NewIPPool("192.168.1.0/30")
 	require.NoError(t, err)
 
@@ -55,12 +56,8 @@ func TestIPPoolExhaustion(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "192.168.1.2", ip2.String())
 
-	ip3, err := pool.GetOrAssign("mac3")
-	assert.NoError(t, err)
-	assert.Equal(t, "192.168.1.3", ip3.String())
-
-	// Pool should be exhausted now
-	_, err = pool.GetOrAssign("mac4")
+	// Pool should be exhausted now; the broadcast address (.3) is not handed out.
+	_, err = pool.GetOrAssign("mac3")
 	assert.Error(t, err)
 	assert.Equal(t, "cannot find available IP", err.Error())
 }
@@ -128,8 +125,9 @@ func TestIPPoolReleaseNonExistent(t *testing.T) {
 }
 
 func TestIPPoolSmallSubnet(t *testing.T) {
-	// /29 subnet has 8 IPs total: network + 6 usable + broadcast
-	// After skipping network address (.0), we have 7 assignable IPs (.1 through .7)
+	// /29 subnet has 8 IPs total: network + 6 usable + broadcast.
+	// After skipping the network (.0) and broadcast (.7) addresses, we have
+	// 6 assignable host IPs (.1 through .6).
 	pool, err := NewIPPool("172.16.0.0/29")
 	require.NoError(t, err)
 
@@ -140,7 +138,6 @@ func TestIPPoolSmallSubnet(t *testing.T) {
 		"172.16.0.4",
 		"172.16.0.5",
 		"172.16.0.6",
-		"172.16.0.7",
 	}
 
 	for i, expected := range expectedIPs {
@@ -205,4 +202,51 @@ func TestIPPoolReserveInvalidIP(t *testing.T) {
 
 	err = pool.Reserve("not-an-ip", "mac2")
 	assert.Error(t, err)
+}
+
+func TestIPPoolReleaseAddr(t *testing.T) {
+	pool, err := NewIPPool("fd00::/64")
+	require.NoError(t, err)
+
+	ip1, err := pool.GetOrAssign("client1")
+	require.NoError(t, err)
+	ip2, err := pool.GetOrAssign("client2")
+	require.NoError(t, err)
+
+	// Another client cannot release an address it does not hold.
+	assert.False(t, pool.ReleaseAddr(ip1, "client2"))
+	// A stale release for an address that was never leased is ignored.
+	assert.False(t, pool.ReleaseAddr(ip2.Next(), "client2"))
+	assert.Equal(t, map[string]string{ip1.String(): "client1", ip2.String(): "client2"}, pool.Leases())
+
+	assert.True(t, pool.ReleaseAddr(ip1, "client1"))
+	assert.Equal(t, map[string]string{ip2.String(): "client2"}, pool.Leases())
+}
+
+func TestIPPoolDecline(t *testing.T) {
+	pool, err := NewIPPool("fd00::/64")
+	require.NoError(t, err)
+
+	ip1, err := pool.GetOrAssign("client1")
+	require.NoError(t, err)
+
+	// Only the lease holder can decline its address.
+	assert.False(t, pool.Decline(ip1, "client2"))
+	assert.True(t, pool.Decline(ip1, "client1"))
+
+	// The declined address stays out of the pool: neither the declining
+	// client nor anybody else is offered it again.
+	again, err := pool.GetOrAssign("client1")
+	require.NoError(t, err)
+	assert.NotEqual(t, ip1, again)
+	other, err := pool.GetOrAssign("client2")
+	require.NoError(t, err)
+	assert.NotEqual(t, ip1, other)
+
+	// A plain release by DUID does not bring the declined address back.
+	pool.Release("client1")
+	pool.Release("client2")
+	next, err := pool.GetOrAssign("client3")
+	require.NoError(t, err)
+	assert.NotEqual(t, ip1, next)
 }
