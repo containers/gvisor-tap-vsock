@@ -347,7 +347,7 @@ type Server struct {
 func New(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone) (*Server, error) {
 	upstream := newCachingResolver(&net.Resolver{
 		PreferGo: false,
-	})
+	}, defaultCacheTTL, defaultCacheBytes)
 	return NewWithUpstreamResolver(udpConn, tcpLn, zones, upstream)
 }
 

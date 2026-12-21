@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -44,12 +46,13 @@ func addrs(ip string) []net.IPAddr {
 
 func TestCachingResolver_Expiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		const ttl = 30 * time.Second
 		upstream := &countingResolver{addrs: addrs("192.0.2.1")}
-		r := newCachingResolver(upstream)
+		r := newCachingResolver(upstream, ttl, defaultCacheBytes)
 		require.Equal(t, "192.0.2.1", lookup(t, r, "example.org."))
 
 		upstream.addrs = addrs("192.0.2.2")
-		time.Sleep(upstreamCacheTTL - 1)
+		time.Sleep(ttl - 1)
 		require.Equal(t, "192.0.2.1", lookup(t, r, "example.org."))
 
 		// A hit does not extend the life of the entry.
@@ -57,15 +60,34 @@ func TestCachingResolver_Expiry(t *testing.T) {
 		require.Equal(t, "192.0.2.2", lookup(t, r, "example.org."))
 
 		// The new answer is kept for a whole TTL.
-		time.Sleep(upstreamCacheTTL - 1)
+		time.Sleep(ttl - 1)
 		require.Equal(t, "192.0.2.2", lookup(t, r, "example.org."))
 		require.Len(t, upstream.lookups, 2)
+		requireConsistent(t, r)
+	})
+}
+
+func TestCachingResolver_RemovesExpired(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newCachingResolver(&countingResolver{addrs: addrs("192.0.2.1")}, time.Minute, defaultCacheBytes)
+		for i := range 10 {
+			lookup(t, r, fmt.Sprintf("%d.example.org.", i))
+		}
+		time.Sleep(time.Minute - 1)
+		lookup(t, r, "recent.example.org.")
+		require.Len(t, r.entries, 11)
+
+		time.Sleep(1)
+		lookup(t, r, "example.org.")
+		require.Len(t, r.entries, 2)
+		require.Contains(t, r.entries, "recent.example.org.")
+		requireConsistent(t, r)
 	})
 }
 
 func TestCachingResolver_IgnoresCase(t *testing.T) {
 	upstream := &countingResolver{addrs: addrs("192.0.2.1")}
-	r := newCachingResolver(upstream)
+	r := newCachingResolver(upstream, time.Minute, defaultCacheBytes)
 	lookup(t, r, "eXample.ORG.")
 	lookup(t, r, "example.org.")
 	lookup(t, r, "www.example.org.")
@@ -75,20 +97,24 @@ func TestCachingResolver_IgnoresCase(t *testing.T) {
 func TestCachingResolver_DoesNotCacheErrors(t *testing.T) {
 	upstream := &countingResolver{addrs: addrs("192.0.2.1")}
 	upstream.err = errors.New("network is unreachable")
-	r := newCachingResolver(upstream)
+	r := newCachingResolver(upstream, time.Minute, defaultCacheBytes)
 	_, err := r.LookupIPAddr(context.Background(), "example.org.")
 	require.ErrorIs(t, err, upstream.err)
 
 	upstream.err = nil
 	require.Equal(t, "192.0.2.1", lookup(t, r, "example.org."))
+	require.Len(t, upstream.lookups, 2)
 }
 
 func TestCachingResolver_SharesNoMemory(t *testing.T) {
 	upstream := &countingResolver{addrs: addrs("192.0.2.1")}
-	r := newCachingResolver(upstream)
-	lookup(t, r, "example.org.")
+	r := newCachingResolver(upstream, time.Minute, defaultCacheBytes)
+	miss, err := r.LookupIPAddr(context.Background(), "example.org.")
+	require.NoError(t, err)
+	miss[0].IP[15] = 66 // the first caller changes its answer
+	require.Equal(t, "192.0.2.1", lookup(t, r, "example.org."))
 
-	upstream.addrs[0].IP[15] = 66 // the resolver reuses its memory
+	upstream.addrs[0].IP[15] = 77 // the resolver reuses its memory
 	hit, err := r.LookupIPAddr(context.Background(), "example.org.")
 	require.NoError(t, err)
 	require.Equal(t, "192.0.2.1", hit[0].String())
@@ -98,33 +124,127 @@ func TestCachingResolver_SharesNoMemory(t *testing.T) {
 	require.Len(t, upstream.lookups, 1)
 }
 
-func TestCachingResolver_IsBounded(t *testing.T) {
-	r := newCachingResolver(&countingResolver{addrs: addrs("192.0.2.1")})
-	for i := range upstreamCacheMaxEntries {
-		lookup(t, r, fmt.Sprintf("%d.example.org.", i))
+func TestCachingResolver_EvictsLeastRecentlyUsed(t *testing.T) {
+	upstream := &countingResolver{addrs: addrs("192.0.2.1")}
+	r := newCachingResolver(upstream, time.Minute, 3*(&cachedAddrs{key: "a.", addrs: upstream.addrs}).bytes())
+	for _, name := range []string{"a.", "b.", "c.", "a.", "d."} {
+		lookup(t, r, name)
 	}
-	require.Len(t, r.entries, upstreamCacheMaxEntries)
-	lookup(t, r, "example.org.")
-	require.LessOrEqual(t, len(r.entries), upstreamCacheMaxEntries)
-	require.Contains(t, r.entries, "example.org.")
+
+	// d replaced b, because a was used again.
+	upstream.lookups = nil
+	for _, name := range []string{"a.", "c.", "d."} {
+		lookup(t, r, name)
+	}
+	require.Empty(t, upstream.lookups)
+	lookup(t, r, "b.")
+	require.Equal(t, []string{"b."}, upstream.lookups)
 }
 
-func TestCachingResolver_DoesNotCacheLargeAnswers(t *testing.T) {
-	upstream := &countingResolver{}
-	r := newCachingResolver(upstream)
-	for _, tc := range []struct{ size, lookups int }{
-		{upstreamCacheMaxAddrs, 1},
-		{upstreamCacheMaxAddrs + 1, 2},
-	} {
-		upstream.addrs = make([]net.IPAddr, tc.size)
-		upstream.lookups = nil
-		for range 2 {
-			got, err := r.LookupIPAddr(context.Background(), fmt.Sprintf("%d.example.org.", tc.size))
-			require.NoError(t, err)
-			require.Len(t, got, tc.size)
-		}
-		require.Len(t, upstream.lookups, tc.lookups, "%d addresses", tc.size)
+// Two lookups of the same name can miss the cache at the same time.
+func TestCachingResolver_StoresNameOnce(t *testing.T) {
+	r := newCachingResolver(&countingResolver{}, time.Minute, defaultCacheBytes)
+	r.put("example.org.", addrs("192.0.2.1"))
+	r.put("example.org.", addrs("192.0.2.2"))
+	require.Equal(t, "192.0.2.2", lookup(t, r, "example.org."))
+	require.Equal(t, 1, r.recent.Len())
+	requireConsistent(t, r)
+}
+
+// manyAddrs returns as many addresses as a DNS answer can hold: about 4000 A and
+// 2300 AAAA records.
+func manyAddrs() []net.IPAddr {
+	addrs := make([]net.IPAddr, 6300)
+	for i := range addrs {
+		addrs[i].IP = make(net.IP, net.IPv6len)
 	}
+	return addrs
+}
+
+func TestCachingResolver_CachesLargestAnswers(t *testing.T) {
+	upstream := &countingResolver{addrs: manyAddrs()}
+	r := newCachingResolver(upstream, time.Minute, defaultCacheBytes)
+	for range 2 {
+		got, err := r.LookupIPAddr(context.Background(), "example.org.")
+		require.NoError(t, err)
+		require.Len(t, got, len(upstream.addrs))
+	}
+	require.Len(t, upstream.lookups, 1)
+}
+
+// The size of the entries is an estimate, so compare it with the real one.
+func TestCachingResolver_BoundsMemory(t *testing.T) {
+	long := strings.Repeat("x", 240)
+	for name, tc := range map[string]struct {
+		prefix string
+		answer func() []net.IPAddr
+	}{
+		"usual":      {"", func() []net.IPAddr { return addrs("192.0.2.1") }},
+		"largest":    {"", manyAddrs},
+		"long names": {long, func() []net.IPAddr { return addrs("192.0.2.1") }},
+		"zones":      {"", func() []net.IPAddr { return []net.IPAddr{{IP: net.IPv6loopback, Zone: strings.Clone(long)}} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := heapBytes()
+			upstream := &countingResolver{}
+			r := newCachingResolver(upstream, time.Hour, defaultCacheBytes)
+			size := (&cachedAddrs{key: tc.prefix, addrs: tc.answer()}).bytes()
+			for i := range 2 * defaultCacheBytes / size {
+				upstream.addrs = tc.answer()
+				_, err := r.LookupIPAddr(context.Background(), fmt.Sprintf("%s%d.example.org.", tc.prefix, i))
+				require.NoError(t, err)
+			}
+			requireConsistent(t, r)
+			upstream.lookups = nil // not part of the cache
+			used := heapBytes() - before
+			require.Less(t, used, defaultCacheBytes*5/4)
+			require.Greater(t, used, defaultCacheBytes/3)
+			runtime.KeepAlive(r)
+		})
+	}
+}
+
+func TestCachingResolver_LargeAnswerEvictsSeveral(t *testing.T) {
+	upstream := &countingResolver{addrs: addrs("192.0.2.1")}
+	r := newCachingResolver(upstream, time.Minute, 100*entryBytes)
+	for i := range 50 {
+		lookup(t, r, fmt.Sprintf("%d.example.org.", i))
+	}
+	upstream.addrs = make([]net.IPAddr, 50*entryBytes/addrBytes)
+	_, err := r.LookupIPAddr(context.Background(), "large.example.org.")
+	require.NoError(t, err)
+	require.Contains(t, r.entries, "large.example.org.")
+	requireConsistent(t, r)
+
+	// An answer larger than the whole budget is returned but not kept.
+	upstream.addrs = make([]net.IPAddr, 100*entryBytes/addrBytes)
+	got, err := r.LookupIPAddr(context.Background(), "huge.example.org.")
+	require.NoError(t, err)
+	require.Len(t, got, len(upstream.addrs))
+	requireConsistent(t, r)
+}
+
+// requireConsistent checks that the map, the list and the size agree, and that
+// the cache is within its budget.
+func requireConsistent(t *testing.T, r *cachingResolver) {
+	t.Helper()
+	bytes := 0
+	for el := r.recent.Front(); el != nil; el = el.Next() {
+		entry := el.Value.(*cachedAddrs)
+		require.Same(t, el, r.entries[entry.key])
+		bytes += entry.bytes()
+	}
+	require.Len(t, r.entries, r.recent.Len())
+	require.Equal(t, bytes, r.bytes)
+	require.LessOrEqual(t, r.bytes, r.maxBytes)
+}
+
+func heapBytes() int {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int(m.HeapAlloc) //nolint:gosec // far below the maximum
 }
 
 // blockingResolver answers slow.example.org. only once release is closed.
@@ -144,7 +264,7 @@ func (r *blockingResolver) LookupIPAddr(_ context.Context, host string) ([]net.I
 func TestCachingResolver_SlowLookupDoesNotBlockOthers(t *testing.T) {
 	upstream := &blockingResolver{started: make(chan struct{}), release: make(chan struct{})}
 	defer close(upstream.release)
-	r := newCachingResolver(upstream)
+	r := newCachingResolver(upstream, time.Minute, defaultCacheBytes)
 	go func() { _, _ = r.LookupIPAddr(context.Background(), "slow.example.org.") }()
 	<-upstream.started
 
@@ -160,16 +280,16 @@ func TestCachingResolver_SlowLookupDoesNotBlockOthers(t *testing.T) {
 	}
 }
 
-// Checks for data races only.
 func TestCachingResolver_Concurrent(t *testing.T) {
-	r := newCachingResolver(&countingResolver{addrs: addrs("192.0.2.1")})
+	r := newCachingResolver(&countingResolver{addrs: addrs("192.0.2.1")}, time.Minute, 100*entryBytes) // evicts
 	var wg sync.WaitGroup
-	for i := range 4 * upstreamCacheMaxEntries {
+	for i := range 4000 {
 		wg.Go(func() {
 			_, _ = r.LookupIPAddr(context.Background(), fmt.Sprintf("%d.example.org.", i/2))
 		})
 	}
 	wg.Wait()
+	requireConsistent(t, r)
 }
 
 func TestNew_CachesHostLookups(t *testing.T) {

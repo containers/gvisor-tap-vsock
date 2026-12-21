@@ -206,12 +206,12 @@ It runs a DHCP server. It allows VMs to configure the network automatically (IP,
 
 The gateway also runs a DNS server. It can be configured to serve static zones.
 
+Names outside these zones are resolved by the host. The addresses found are cached for 5 seconds, so a change seen by the host can take up to 5 more seconds to reach the VMs.
+
 Activate it by changing the `/etc/resolv.conf` file inside the VM with:
 ```
 nameserver 192.168.127.1
 ```
-
-Other names are resolved by the host. The addresses found are cached for 5 seconds, so a change can take that long to reach the VMs.
 
 ### Port forwarding
 
