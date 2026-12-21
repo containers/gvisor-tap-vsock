@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -85,6 +86,29 @@ func TestCachingResolver_RemovesExpired(t *testing.T) {
 	})
 }
 
+// A hit does not extend the life of an entry, so the most recently used one can
+// be the first to expire.
+func TestCachingResolver_RemovesExpiredBeforeEvicting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &countingResolver{addrs: addrs("192.0.2.1")}
+		size := (&cachedAddrs{key: "a.", addrs: upstream.addrs}).bytes()
+		r := newCachingResolver(upstream, 5*time.Second, 2*size)
+		lookup(t, r, "a.")
+		time.Sleep(3 * time.Second)
+		lookup(t, r, "b.")
+		time.Sleep(time.Second)
+		lookup(t, r, "a.") // a is now more recently used than b
+
+		time.Sleep(time.Second) // a expires
+		lookup(t, r, "c.")
+		requireConsistent(t, r)
+
+		upstream.lookups = nil
+		lookup(t, r, "b.")
+		require.Empty(t, upstream.lookups)
+	})
+}
+
 func TestCachingResolver_IgnoresCase(t *testing.T) {
 	upstream := &countingResolver{addrs: addrs("192.0.2.1")}
 	r := newCachingResolver(upstream, time.Minute, defaultCacheBytes)
@@ -147,12 +171,12 @@ func TestCachingResolver_StoresNameOnce(t *testing.T) {
 	r.put("example.org.", addrs("192.0.2.1"))
 	r.put("example.org.", addrs("192.0.2.2"))
 	require.Equal(t, "192.0.2.2", lookup(t, r, "example.org."))
-	require.Equal(t, 1, r.recent.Len())
+	require.Len(t, r.entries, 1)
 	requireConsistent(t, r)
 }
 
-// manyAddrs returns as many addresses as a DNS answer can hold: about 4000 A and
-// 2300 AAAA records.
+// manyAddrs returns about as many addresses as a lookup can find: 4000 A and 2300
+// AAAA records, each filling a DNS message of 64 KB.
 func manyAddrs() []net.IPAddr {
 	addrs := make([]net.IPAddr, 6300)
 	for i := range addrs {
@@ -216,27 +240,34 @@ func TestCachingResolver_LargeAnswerEvictsSeveral(t *testing.T) {
 	require.Contains(t, r.entries, "large.example.org.")
 	requireConsistent(t, r)
 
-	// An answer larger than the whole budget is returned but not kept.
+	// An answer larger than the whole budget is returned but not kept, and does
+	// not evict the others.
+	kept := len(r.entries)
 	upstream.addrs = make([]net.IPAddr, 100*entryBytes/addrBytes)
 	got, err := r.LookupIPAddr(context.Background(), "huge.example.org.")
 	require.NoError(t, err)
 	require.Len(t, got, len(upstream.addrs))
+	require.Len(t, r.entries, kept)
 	requireConsistent(t, r)
 }
 
-// requireConsistent checks that the map, the list and the size agree, and that
+// requireConsistent checks that the map, the lists and the size agree, and that
 // the cache is within its budget.
 func requireConsistent(t *testing.T, r *cachingResolver) {
 	t.Helper()
 	bytes := 0
-	for el := r.recent.Front(); el != nil; el = el.Next() {
-		entry := el.Value.(*cachedAddrs)
-		require.Same(t, el, r.entries[entry.key])
+	for _, entry := range r.entries {
 		bytes += entry.bytes()
 	}
-	require.Len(t, r.entries, r.recent.Len())
 	require.Equal(t, bytes, r.bytes)
 	require.LessOrEqual(t, r.bytes, r.maxBytes)
+	for _, l := range []*list.List{r.recent, r.byAge} {
+		require.Len(t, r.entries, l.Len())
+		for el := l.Front(); el != nil; el = el.Next() {
+			entry := el.Value.(*cachedAddrs)
+			require.Same(t, entry, r.entries[entry.key])
+		}
+	}
 }
 
 func heapBytes() int {
