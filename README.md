@@ -211,6 +211,8 @@ Activate it by changing the `/etc/resolv.conf` file inside the VM with:
 nameserver 192.168.127.1
 ```
 
+Other names are resolved by the host. The addresses found are cached for 5 seconds, so a change can take that long to reach the VMs.
+
 ### Port forwarding
 
 Dynamic port forwarding is supported over the host HTTP API when `gvproxy` was
