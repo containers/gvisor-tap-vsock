@@ -44,6 +44,9 @@ type GvproxyCommand struct {
 
 	// SSHPort to access the guest VM
 	SSHPort int
+
+	// EnableIPv6 turns on the optional IPv6 support in the virtual network
+	EnableIPv6 bool
 }
 
 func NewGvproxyCommand() GvproxyCommand {
@@ -214,6 +217,11 @@ func (c *GvproxyCommand) ToCmdline() []string {
 	// ssh-port, which gvproxy ignores when a config file is used
 	if c.ConfigFile == "" {
 		args = append(args, "-ssh-port", strconv.Itoa(c.SSHPort))
+	}
+
+	// enable-ipv6
+	if c.EnableIPv6 {
+		args = append(args, "-enable-ipv6")
 	}
 
 	// sockets
