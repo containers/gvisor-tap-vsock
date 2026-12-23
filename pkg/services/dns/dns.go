@@ -342,13 +342,18 @@ type Server struct {
 	handler *dnsHandler
 }
 
+// New returns a server that answers from zones, and resolves other names with
+// the resolver of the host. It caches the addresses it finds for a few seconds.
 func New(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone) (*Server, error) {
-	upstream := &net.Resolver{
+	upstream := newCachingResolver(&net.Resolver{
 		PreferGo: false,
-	}
+	}, defaultCacheTTL, defaultCacheBytes)
 	return NewWithUpstreamResolver(udpConn, tcpLn, zones, upstream)
 }
 
+// NewWithUpstreamResolver is like New, but uses the given resolver and does not
+// cache its answers. Record types that the resolver has no method for, such as
+// SOA and PTR, are still forwarded to the DNS servers of the host.
 func NewWithUpstreamResolver(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone, upstream upstreamResolver) (*Server, error) {
 	handler := &dnsHandler{
 		zones:       zones,
