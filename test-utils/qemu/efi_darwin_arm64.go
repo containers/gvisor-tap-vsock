@@ -1,4 +1,6 @@
-package e2eqemu
+//go:build darwin && arm64
+
+package qemu
 
 import (
 	"fmt"
@@ -6,8 +8,8 @@ import (
 	"path/filepath"
 )
 
-func efiArgs() ([]string, error) {
-	ovmfVars, err := os.Create(filepath.Join(runDir, "ovmf_vars.fd"))
+func efiArgs(efiVarsDir string) ([]string, error) {
+	ovmfVars, err := os.Create(filepath.Join(efiVarsDir, "ovmf_vars.fd"))
 	if err != nil {
 		return nil, err
 	}
@@ -31,7 +33,7 @@ func efiArgs() ([]string, error) {
  * location for Qemu and use it to look for edk2-code-fd
  */
 func getEdk2CodeFdPathFromQemuBinaryPath() string {
-	return filepath.Clean(filepath.Join(filepath.Dir(qemuExecutable()), "..", "share", "qemu"))
+	return filepath.Clean(filepath.Join(filepath.Dir(executable()), "..", "share", "qemu"))
 }
 
 /*
