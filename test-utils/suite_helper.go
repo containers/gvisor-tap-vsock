@@ -175,7 +175,14 @@ func (h *SuiteHelper) TeardownSuite() {
 }
 
 func (h *SuiteHelper) SSHExec(cmd ...string) ([]byte, error) {
-	return h.SSHCommand(cmd...).Output()
+	out, err := h.SSHCommand(cmd...).Output()
+	if err != nil {
+		// Convert ExitError with byte array stderr to readable error
+		if exitErr, ok := err.(*exec.ExitError); ok && len(exitErr.Stderr) > 0 {
+			return out, fmt.Errorf("%w\nStderr: %s", err, string(exitErr.Stderr))
+		}
+	}
+	return out, err
 }
 
 // sshOptions are used by both ssh and scp. The timeouts make them give up
