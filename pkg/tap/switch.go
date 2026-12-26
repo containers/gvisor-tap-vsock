@@ -148,13 +148,21 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
 		}
 		e.connLock.Unlock()
 
+		// keep delivering to the other guests when one write fails, and
+		// report the first error once every guest has been tried
+		var firstErr error
 		for _, t := range targets {
-			err := e.txBuf(t.conn, buf)
-			if err != nil {
+			if err := e.txBuf(t.conn, buf); err != nil {
 				e.disconnect(t.id, t.conn)
-				return err
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
 			}
 			atomic.AddUint64(&e.Sent, uint64(size))
+		}
+		if firstErr != nil {
+			return firstErr
 		}
 	} else {
 		e.camLock.RLock()
