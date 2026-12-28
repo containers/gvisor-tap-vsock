@@ -3,13 +3,17 @@ package tap
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -98,4 +102,91 @@ func TestSwitchDropsFramesShorterThanEthernetHeader(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Accept did not return after the connection was closed")
 	}
+}
+
+// recordingConn keeps every frame written to it, or fails every write
+// when writeErr is set, like the connection of a guest that just went away.
+type recordingConn struct {
+	net.Conn
+	writeErr      error
+	onFailedWrite func(error)
+
+	lock   sync.Mutex
+	frames [][]byte
+	closed bool
+}
+
+func (c *recordingConn) Write(b []byte) (int, error) {
+	if c.writeErr != nil {
+		if c.onFailedWrite != nil {
+			c.onFailedWrite(c.writeErr)
+		}
+		return 0, c.writeErr
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.frames = append(c.frames, append([]byte(nil), b...))
+	return len(b), nil
+}
+
+func (c *recordingConn) Close() error {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.closed = true
+	return nil
+}
+
+func (c *recordingConn) received() int {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return len(c.frames)
+}
+
+// A failed write to one guest must not keep a broadcast frame from the
+// other guests on the switch.
+func TestSwitchBroadcastContinuesAfterFailedWrite(t *testing.T) {
+	frame := make([]byte, header.EthernetMinimumSize)
+	header.Ethernet(frame).Encode(&header.EthernetFields{
+		SrcAddr: tcpip.LinkAddress("\x5a\x94\xef\xe4\x0c\xdd"),
+		DstAddr: header.EthernetBroadcastAddress,
+		Type:    header.ARPProtocolNumber,
+	})
+
+	sw := NewSwitch(false)
+	failures := []error{errors.New("first broken guest"), errors.New("second broken guest")}
+	var attempted []error
+	broken := make([]*recordingConn, len(failures))
+	for i, failure := range failures {
+		broken[i] = &recordingConn{
+			writeErr:      failure,
+			onFailedWrite: func(err error) { attempted = append(attempted, err) },
+		}
+		sw.connect(protocolConn{Conn: broken[i], protocolImpl: protocolImplementation(types.VfkitProtocol)})
+	}
+
+	healthy := make([]*recordingConn, 3)
+	for j := range healthy {
+		healthy[j] = &recordingConn{}
+		sw.connect(protocolConn{Conn: healthy[j], protocolImpl: protocolImplementation(types.VfkitProtocol)})
+	}
+
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
+	err := sw.tx(pkt)
+	pkt.DecRef()
+
+	// The switch iterates a map, so use the recorded order rather than assuming it.
+	require.ElementsMatch(t, failures, attempted)
+	assert.ErrorIs(t, err, attempted[0])
+	for j, c := range healthy {
+		require.Equal(t, 1, c.received(), "healthy guest %d did not get the broadcast frame", j)
+		assert.Equal(t, frame, c.frames[0])
+	}
+	for _, c := range broken {
+		assert.True(t, c.closed, "failed guest was not closed")
+	}
+	sw.connLock.Lock()
+	remaining := len(sw.conns)
+	sw.connLock.Unlock()
+	assert.Equal(t, len(healthy), remaining)
+	assert.Equal(t, uint64(len(healthy)*len(frame)), atomic.LoadUint64(&sw.Sent))
 }
