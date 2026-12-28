@@ -89,6 +89,10 @@ test-qemu: gvproxy test-companion
 test-mac: gvproxy
 	go test -timeout 20m  -v ./test-vfkit
 
+.PHONY: test-win
+test-win: win-gvproxy vm
+	go test -timeout 20m -v ./test-win
+
 .PHONY: test-mac-debug
 test-mac-debug:
 	go test -timeout 20m  -v ./test-vfkit --debug
