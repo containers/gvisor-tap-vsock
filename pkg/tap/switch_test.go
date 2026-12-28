@@ -105,10 +105,11 @@ func TestSwitchDropsFramesShorterThanEthernetHeader(t *testing.T) {
 }
 
 // recordingConn keeps every frame written to it, or fails every write
-// when broken is set, like the connection of a guest that just went away.
+// when writeErr is set, like the connection of a guest that just went away.
 type recordingConn struct {
 	net.Conn
-	broken bool
+	writeErr      error
+	onFailedWrite func(error)
 
 	lock   sync.Mutex
 	frames [][]byte
@@ -116,8 +117,11 @@ type recordingConn struct {
 }
 
 func (c *recordingConn) Write(b []byte) (int, error) {
-	if c.broken {
-		return 0, errors.New("broken pipe")
+	if c.writeErr != nil {
+		if c.onFailedWrite != nil {
+			c.onFailedWrite(c.writeErr)
+		}
+		return 0, c.writeErr
 	}
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -148,34 +152,41 @@ func TestSwitchBroadcastContinuesAfterFailedWrite(t *testing.T) {
 		Type:    header.ARPProtocolNumber,
 	})
 
-	// e.conns is a map, so the broken guest lands at a random place in
-	// the delivery order: repeat to cover the orders where it is not last
-	for i := 0; i < 20; i++ {
-		sw := NewSwitch(false)
-		broken := &recordingConn{broken: true}
-		brokenID, _ := sw.connect(protocolConn{Conn: broken, protocolImpl: protocolImplementation(types.VfkitProtocol)})
-		healthy := make([]*recordingConn, 3)
-		for j := range healthy {
-			healthy[j] = &recordingConn{}
-			sw.connect(protocolConn{Conn: healthy[j], protocolImpl: protocolImplementation(types.VfkitProtocol)})
+	sw := NewSwitch(false)
+	failures := []error{errors.New("first broken guest"), errors.New("second broken guest")}
+	var attempted []error
+	broken := make([]*recordingConn, len(failures))
+	for i, failure := range failures {
+		broken[i] = &recordingConn{
+			writeErr:      failure,
+			onFailedWrite: func(err error) { attempted = append(attempted, err) },
 		}
-
-		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
-		err := sw.tx(pkt)
-		pkt.DecRef()
-		assert.Error(t, err)
-
-		for j, c := range healthy {
-			require.Equal(t, 1, c.received(), "healthy guest %d did not get the broadcast frame", j)
-			assert.Equal(t, frame, c.frames[0])
-		}
-		assert.True(t, broken.closed)
-		sw.connLock.Lock()
-		_, stillConnected := sw.conns[brokenID]
-		remaining := len(sw.conns)
-		sw.connLock.Unlock()
-		assert.False(t, stillConnected, "broken guest was not disconnected")
-		assert.Equal(t, len(healthy), remaining)
-		assert.Equal(t, uint64(len(healthy)*len(frame)), atomic.LoadUint64(&sw.Sent))
+		sw.connect(protocolConn{Conn: broken[i], protocolImpl: protocolImplementation(types.VfkitProtocol)})
 	}
+
+	healthy := make([]*recordingConn, 3)
+	for j := range healthy {
+		healthy[j] = &recordingConn{}
+		sw.connect(protocolConn{Conn: healthy[j], protocolImpl: protocolImplementation(types.VfkitProtocol)})
+	}
+
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
+	err := sw.tx(pkt)
+	pkt.DecRef()
+
+	// The switch iterates a map, so use the recorded order rather than assuming it.
+	require.ElementsMatch(t, failures, attempted)
+	assert.ErrorIs(t, err, attempted[0])
+	for j, c := range healthy {
+		require.Equal(t, 1, c.received(), "healthy guest %d did not get the broadcast frame", j)
+		assert.Equal(t, frame, c.frames[0])
+	}
+	for _, c := range broken {
+		assert.True(t, c.closed, "failed guest was not closed")
+	}
+	sw.connLock.Lock()
+	remaining := len(sw.conns)
+	sw.connLock.Unlock()
+	assert.Equal(t, len(healthy), remaining)
+	assert.Equal(t, uint64(len(healthy)*len(frame)), atomic.LoadUint64(&sw.Sent))
 }
