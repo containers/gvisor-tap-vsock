@@ -33,6 +33,10 @@ type SuiteConfig struct {
 	IgnPrefix    string
 	ArtifactType string
 	FormatType   string
+	// WritableImage must be set when the VM writes to its disk image. The VM
+	// is then booted from a copy-on-write clone of the cached image, so that
+	// the cached image stays unmodified and can be reused by the next run.
+	WritableImage bool
 
 	DeployTestCompanion bool
 
@@ -62,6 +66,9 @@ type SuiteHelper struct {
 	PrivateKeyFile string
 	PublicKeyFile  string
 	IgnFile        string
+	// clonedImage is the per-run clone of the cached image when
+	// Cfg.WritableImage is set.
+	clonedImage string
 }
 
 func NewSuiteHelper(cfg SuiteConfig) *SuiteHelper {
@@ -112,6 +119,14 @@ func (h *SuiteHelper) SetupSuite() {
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
 	image, err := downloader.DownloadImage(h.Cfg.ArtifactType, h.Cfg.FormatType)
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+	if h.Cfg.WritableImage {
+		// the clone must be on the same volume as the cached image, so it
+		// is created in TmpDir rather than in RunDir
+		h.clonedImage = filepath.Join(h.TmpDir, h.Cfg.IgnPrefix+"-disk"+filepath.Ext(image))
+		_ = os.Remove(h.clonedImage)
+		gomega.Expect(cloneImage(image, h.clonedImage)).Should(gomega.Succeed())
+		image = h.clonedImage
+	}
 
 	publicKey, err := CreateSSHKeys(h.PublicKeyFile, h.PrivateKeyFile)
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
@@ -168,6 +183,9 @@ func (h *SuiteHelper) TeardownSuite() {
 		if err := h.Client.Process.Kill(); err != nil {
 			log.Error(err)
 		}
+	}
+	if h.clonedImage != "" {
+		_ = os.Remove(h.clonedImage)
 	}
 	if h.Cfg.PostTeardown != nil {
 		h.Cfg.PostTeardown()

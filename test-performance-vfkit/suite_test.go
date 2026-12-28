@@ -41,6 +41,7 @@ var helper = e2e_utils.NewSuiteHelper(e2e_utils.SuiteConfig{
 	KeyPrefix:           "id_test_perf_vfkit",
 	IgnPrefix:           "test-perf-vfkit",
 	ArtifactType:        "applehv",
+	WritableImage:       true,
 	FormatType:          "raw.gz",
 	DeployTestCompanion: true,
 	ConfigureGvproxy: func(cmd *types.GvproxyCommand, runDir string) {
