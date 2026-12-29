@@ -1,3 +1,31 @@
+### Building on Windows
+
+The Makefile is used on Windows too, but it needs GNU make and a POSIX shell:
+the recipes set environment variables with the `VAR=value command` shell syntax,
+for instance `GOOS=linux go build ...` to cross-compile `gvforwarder` for the
+VM. When GNU make on Windows finds `sh.exe` in `PATH` it runs the recipes with
+it, otherwise it uses `cmd.exe`, which does not understand this syntax and fails.
+
+To build on Windows:
+
+1. Install [Go](https://go.dev/dl/), [Git for Windows](https://gitforwindows.org/),
+   which provides `sh.exe` and the other tools used by the Makefile, and GNU make,
+   for instance with `winget install ezwinports.make` or `choco install make`.
+2. Run `make` from Git Bash. To run it from PowerShell or `cmd.exe` instead, add
+   the `usr\bin` directory of Git for Windows (`C:\Program Files\Git\usr\bin` by
+   default) to `PATH`. `where.exe sh` shows whether `sh.exe` is found.
+
+```shell
+# gvproxy.exe and gvproxy-arm64.exe
+make win-gvproxy
+
+# win-sshproxy.exe and win-sshproxy-arm64.exe
+make win-sshproxy
+
+# gvforwarder, for the Linux VM
+make vm
+```
+
 ### Running tests
 
 #### Functional tests
@@ -9,7 +37,16 @@ make test-mac
 
 # QEMU (Linux or macOS)
 make test-qemu
+
+# Hyper-V (Windows)
+make test-win
 ```
+
+The Hyper-V suite needs Hyper-V to be enabled and an OpenSSH client (`ssh.exe`,
+included in Windows 10 and later). Run it from an elevated (Administrator) shell:
+it registers the hvsock services it uses under `HKEY_LOCAL_MACHINE`, and creates
+and removes a Hyper-V VM. See [Building on Windows](#building-on-windows) for
+running `make` on Windows.
 
 #### Performance tests
 

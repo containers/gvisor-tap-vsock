@@ -40,14 +40,15 @@ var (
 )
 
 var helper = e2e_utils.NewSuiteHelper(e2e_utils.SuiteConfig{
-	Sock:         sockName,
-	SSHPort:      sshPort,
-	IgnitionUser: ignitionUser,
-	PasswordHash: ignitionPasswordHash,
-	KeyPrefix:    "id_test_vfkit",
-	IgnPrefix:    "test",
-	ArtifactType: "applehv",
-	FormatType:   "raw.gz",
+	Sock:          sockName,
+	SSHPort:       sshPort,
+	IgnitionUser:  ignitionUser,
+	PasswordHash:  ignitionPasswordHash,
+	KeyPrefix:     "id_test_vfkit",
+	IgnPrefix:     "test",
+	ArtifactType:  "applehv",
+	WritableImage: true,
+	FormatType:    "raw.gz",
 	ConfigureGvproxy: func(cmd *types.GvproxyCommand, runDir string) {
 		cmd.AddVfkitSocket("unixgram://" + filepath.Join(runDir, vfkitSockName))
 	},

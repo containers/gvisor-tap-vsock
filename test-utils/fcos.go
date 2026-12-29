@@ -43,6 +43,27 @@ func imageName(info *fcosDownloadInfo) string {
 	return urlSplit[len(urlSplit)-1]
 }
 
+func (downloader *FcosDownload) DownloadImageFromURL(url string) (string, error) {
+	info := &fcosDownloadInfo{
+		Location: url,
+	}
+	compressedImage := filepath.Join(downloader.DataDir, imageName(info))
+	err := DownloadVMImageIfMissing(url, compressedImage)
+
+	if err != nil {
+		return "", err
+	}
+
+	uncompressedImage := ""
+	if uncompressedImage, err = Decompress(compressedImage); err != nil {
+		// there is no checksum to validate the cached archive against, remove
+		// it so that the next run downloads it again instead of failing the same way
+		_ = os.Remove(compressedImage)
+		return "", err
+	}
+	return uncompressedImage, nil
+}
+
 func (downloader *FcosDownload) DownloadImage(artifactType string, formatType string) (string, error) {
 	info, err := getFCOSDownload(artifactType, formatType)
 	if err != nil {

@@ -14,6 +14,8 @@ It can be used with QEMU, Hyperkit, Hyper-V and User Mode Linux.
 make
 ```
 
+On Windows, `make` needs a POSIX shell, see [Building on Windows](./DEVELOPMENT.md#building-on-windows).
+
 ## Run with QEMU (Linux or macOS)
 
 Usually with QEMU, to not run as root, you would have to use `-netdev user,id=n0`.
