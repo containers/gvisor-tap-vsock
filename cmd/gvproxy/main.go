@@ -236,7 +236,7 @@ func run(ctx context.Context, g *errgroup.Group, config *GvproxyConfig) error {
 			if err := qemuListener.Close(); err != nil {
 				log.Errorf("error closing %s: %q", config.Interfaces.Qemu, err)
 			}
-			return os.Remove(config.Interfaces.Qemu)
+			return nil
 		})
 
 		g.Go(func() error {
@@ -261,7 +261,7 @@ func run(ctx context.Context, g *errgroup.Group, config *GvproxyConfig) error {
 			if err := bessListener.Close(); err != nil {
 				log.Errorf("error closing %s: %q", config.Interfaces.Bess, err)
 			}
-			return os.Remove(config.Interfaces.Bess)
+			return nil
 		})
 
 		g.Go(func() error {
@@ -286,8 +286,10 @@ func run(ctx context.Context, g *errgroup.Group, config *GvproxyConfig) error {
 			if err := conn.Close(); err != nil {
 				log.Errorf("error closing %s: %q", config.Interfaces.Vfkit, err)
 			}
-			vfkitSocketURI, _ := url.Parse(config.Interfaces.Vfkit)
-			return os.Remove(vfkitSocketURI.Path)
+			if vfkitSocketURI, err := url.Parse(config.Interfaces.Vfkit); err == nil && vfkitSocketURI.Scheme == "unixgram" && vfkitSocketURI.Path != "" {
+				return os.Remove(vfkitSocketURI.Path)
+			}
+			return nil
 		})
 
 		g.Go(func() error {

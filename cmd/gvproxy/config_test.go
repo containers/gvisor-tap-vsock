@@ -376,6 +376,47 @@ interfaces:
 `,
 		},
 		{
+			CaseName:    "FD transport: VFKit and Listen",
+			Args:        []string{"-listen", "fd://4", "-listen-vfkit", "fd://3", "-ssh-port", "-1"},
+			InputConfig: "",
+			ResultConfig: `listen:
+    - fd://4
+log-level: info
+stack:
+    mtu: 1500
+    subnet: 192.168.127.0/24
+    gatewayIP: 192.168.127.1
+    deviceIP: 192.168.127.2
+    hostIP: 192.168.127.254
+    gatewayMacAddress: 5a:94:ef:e4:0c:dd
+    dns:
+        - name: containers.internal.
+          protected: true
+          records:
+            - name: gateway
+              ip: 192.168.127.1
+            - name: host
+              ip: 192.168.127.254
+        - name: docker.internal.
+          protected: true
+          records:
+            - name: gateway
+              ip: 192.168.127.1
+            - name: host
+              ip: 192.168.127.254
+    nat:
+        192.168.127.254: 127.0.0.1
+    gatewayVirtualIPs:
+        - 192.168.127.254
+    dhcpStaticLeases:
+        192.168.127.2: 5a:94:ef:e4:0c:ee
+    vpnKitUUIDMacAddresses:
+        c3d68012-0208-11ea-9fd7-f2189899ab08: 5a:94:ef:e4:0c:ee
+interfaces:
+    vfkit: fd://3
+`,
+		},
+		{
 			CaseName:    "Legacy from README: vsock",
 			Args:        []string{"-debug", "-listen", "unix:///tmp/network.sock", "-listen-qemu", "unix:///tmp/qemu.sock"},
 			InputConfig: "",
