@@ -36,6 +36,13 @@ func defaultListenURL(url *url.URL) (net.Listener, error) {
 		return listener, nil
 	case "tcp":
 		return net.Listen("tcp", url.Host)
+	case "fd":
+		f, err := fileFromFDURL(url, false)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		return fileListener(f)
 	default:
 		return nil, errors.New("unexpected scheme")
 	}

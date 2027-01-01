@@ -40,6 +40,14 @@ func Dial(endpoint string) (net.Conn, string, error) {
 		}
 		conn, err := stdio.Dial(parsed.Path, values...)
 		return conn, "", err
+	case "fd":
+		f, err := fileFromFDURL(parsed, true)
+		if err != nil {
+			return nil, "", err
+		}
+		defer f.Close()
+		conn, err := net.FileConn(f)
+		return conn, parsed.Path, err
 	default:
 		return nil, "", errors.New("unexpected scheme")
 	}

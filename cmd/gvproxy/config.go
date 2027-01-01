@@ -333,11 +333,13 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string) 
 		if err != nil || uri == nil {
 			return config, fmt.Errorf("invalid value for bess listen address: %w", err)
 		}
-		if uri.Scheme != "unixpacket" {
-			return config, errors.New("bess listen address must be unixpacket:// address")
+		if uri.Scheme != "unixpacket" && uri.Scheme != "fd" {
+			return config, errors.New("bess listen address must be unixpacket:// or fd:// address")
 		}
-		if _, err := os.Stat(uri.Path); err == nil {
-			return config, fmt.Errorf("%q already exists", uri.Path)
+		if uri.Scheme == "unixpacket" {
+			if _, err := os.Stat(uri.Path); err == nil {
+				return config, fmt.Errorf("%q already exists", uri.Path)
+			}
 		}
 	}
 	if config.Interfaces.Vfkit != "" {
@@ -345,11 +347,13 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string) 
 		if err != nil || uri == nil {
 			return config, fmt.Errorf("invalid value for vfkit listen address: %w", err)
 		}
-		if uri.Scheme != "unixgram" {
-			return config, errors.New("vfkit listen address must be unixgram:// address")
+		if uri.Scheme != "unixgram" && uri.Scheme != "fd" {
+			return config, errors.New("vfkit listen address must be unixgram:// or fd:// address")
 		}
-		if _, err := os.Stat(uri.Path); err == nil {
-			return config, fmt.Errorf("%q already exists", uri.Path)
+		if uri.Scheme == "unixgram" {
+			if _, err := os.Stat(uri.Path); err == nil {
+				return config, fmt.Errorf("%q already exists", uri.Path)
+			}
 		}
 	}
 
