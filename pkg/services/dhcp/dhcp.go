@@ -51,10 +51,6 @@ func handler(configuration *types.Configuration, ipPool *tap.IPPool) server4.Han
 		reply.UpdateOption(dhcpv4.Option{Code: dhcpv4.OptionRouter, Value: dhcpv4.IP(net.ParseIP(configuration.GatewayIP))})
 		reply.UpdateOption(dhcpv4.Option{Code: dhcpv4.OptionDomainNameServer, Value: dhcpv4.IPs([]net.IP{net.ParseIP(configuration.GatewayIP)})})
 
-		if configuration.BootFileName != "" {
-			reply.UpdateOption(dhcpv4.OptBootFileName(configuration.BootFileName))
-		}
-
 		mtu := configuration.MTU
 		if mtu < 0 || mtu > math.MaxUint16 {
 			log.Errorf("dhcp: invalid MTU %d", mtu)
@@ -82,11 +78,23 @@ func handler(configuration *types.Configuration, ipPool *tap.IPPool) server4.Han
 			maxPacketSize = mtu
 		}
 		// RFC 2131's packet-size limit includes the IPv4 and UDP headers (20 and 8 bytes respectively).
-		addSearchDomains(reply, configuration.DNSSearchDomains, maxPacketSize-header.IPv4MinimumSize-header.UDPMinimumSize)
+		maxSize := maxPacketSize - header.IPv4MinimumSize - header.UDPMinimumSize
+		if configuration.BootFileName != "" {
+			addBootFileName(reply, configuration.BootFileName, maxSize)
+		}
+		addSearchDomains(reply, configuration.DNSSearchDomains, maxSize)
 
 		if _, err := conn.WriteTo(reply.ToBytes(), peer); err != nil {
 			log.Errorf("dhcp: cannot reply to client: %v", err)
 		}
+	}
+}
+
+func addBootFileName(reply *dhcpv4.DHCPv4, bootFileName string, maxSize int) {
+	reply.UpdateOption(dhcpv4.OptBootFileName(bootFileName))
+	if size := len(reply.ToBytes()); size > maxSize {
+		log.Errorf("dhcp: omitting boot file name: reply would be %d bytes, maximum is %d", size, maxSize)
+		reply.Options.Del(dhcpv4.OptionBootfileName)
 	}
 }
 

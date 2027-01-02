@@ -51,7 +51,7 @@ func TestHandlerSearchDomainsFitPacketSize(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, messageType := range []dhcpv4.MessageType{dhcpv4.MessageTypeDiscover, dhcpv4.MessageTypeRequest} {
 				t.Run(messageType.String(), func(t *testing.T) {
-					packet, reply := handlerReply(t, domains, tt.mtu, messageType, tt.option)
+					packet, reply := handlerReply(t, domains, "", tt.mtu, messageType, tt.option)
 					require.LessOrEqual(t, len(packet)+28, tt.packetSize, "reply must fit including IPv4/UDP headers")
 					search := reply.DomainSearch()
 					require.NotNil(t, search, "search option must contain complete, decodable names")
@@ -74,22 +74,53 @@ func TestHandlerSearchDomainsFitPacketSize(t *testing.T) {
 
 func TestHandlerRetainsSmallSearchList(t *testing.T) {
 	domains := []string{"example.test", "other.example.test"}
-	_, reply := handlerReply(t, domains, 1500, dhcpv4.MessageTypeDiscover, nil)
+	_, reply := handlerReply(t, domains, "", 1500, dhcpv4.MessageTypeDiscover, nil)
 	require.Equal(t, domains, reply.DomainSearch().Labels)
 }
 
 func TestHandlerOmitsSearchListWhenFirstDomainDoesNotFit(t *testing.T) {
 	domain := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." +
 		strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
-	packet, reply := handlerReply(t, []string{domain}, 550, dhcpv4.MessageTypeDiscover, nil)
+	packet, reply := handlerReply(t, []string{domain}, "", 550, dhcpv4.MessageTypeDiscover, nil)
 	require.LessOrEqual(t, len(packet)+28, 550)
 	require.Nil(t, reply.DomainSearch())
 }
 
-func handlerReply(t *testing.T, domains []string, mtu int, messageType dhcpv4.MessageType, option *dhcpv4.Option) ([]byte, *dhcpv4.DHCPv4) {
+func TestHandlerBootFileNameFitsPacketSize(t *testing.T) {
+	domains := []string{"example.test"}
+	tests := []struct {
+		name       string
+		nameLength int
+		option     *dhcpv4.Option
+		packetSize int
+		omitted    bool
+	}{
+		{name: "fits default size", nameLength: 200, packetSize: 576},
+		{name: "exceeds default size", nameLength: 600, packetSize: 576, omitted: true},
+		{name: "fits client limit", nameLength: 600, option: optionPtr(dhcpv4.OptMaxMessageSize(1024)), packetSize: 1024},
+		{name: "exceeds MTU", nameLength: 1500, option: optionPtr(dhcpv4.OptMaxMessageSize(4096)), packetSize: 1500, omitted: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bootFileName := strings.Repeat("a", tt.nameLength)
+			packet, reply := handlerReply(t, domains, bootFileName, 1500, dhcpv4.MessageTypeDiscover, tt.option)
+			require.LessOrEqual(t, len(packet)+28, tt.packetSize, "reply must fit including IPv4/UDP headers")
+			require.Equal(t, domains, reply.DomainSearch().Labels)
+			if tt.omitted {
+				require.False(t, reply.Options.Has(dhcpv4.OptionBootfileName))
+			} else {
+				require.Equal(t, bootFileName, reply.BootFileNameOption())
+			}
+		})
+	}
+}
+
+func handlerReply(t *testing.T, domains []string, bootFileName string, mtu int, messageType dhcpv4.MessageType, option *dhcpv4.Option) ([]byte, *dhcpv4.DHCPv4) {
 	t.Helper()
 	configuration := &types.Configuration{
 		Subnet: "192.0.2.0/24", GatewayIP: "192.0.2.1", MTU: mtu, DNSSearchDomains: domains,
+		BootFileName: bootFileName,
 	}
 	pool, err := tap.NewIPPool(configuration.Subnet)
 	require.NoError(t, err)
